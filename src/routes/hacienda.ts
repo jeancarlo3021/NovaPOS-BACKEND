@@ -12,6 +12,7 @@ import { comprobanteEmailHtml, comprobanteEmailAsunto, type DatosCorreoComproban
 import { parseHaciendaXml } from '../services/haciendaXml.js';
 import { notifyFeError, notifyQuotaLow } from '../services/whatsappNotify.js';
 import { configEfectiva, razonSocialDe } from '../services/feCompartida.js';
+import { fueraDelComprobante } from '../services/feExclusion.js';
 import { descontarVenta, devolverVenta } from '../services/ventaStock.js';
 import { snapshotItemCosts } from '../services/recipeConsumption.js';
 import { esTenantDemo, marcarComprobanteDemo, AMBIENTE_DEMO, CABYS_DEMO } from '../services/feDemo.js';
@@ -1010,7 +1011,8 @@ export async function emitInvoiceCore(
       for (const p of prods ?? []) prodMap.set((p as any).id, p);
     }
     // No se envían a Hacienda los productos SIN PRECIO (precio 0) ni los marcados
-    // "no enviar a Hacienda". Igual quedan en la venta y en el ticket.
+    // "no enviar a Hacienda" QUE ADEMÁS no se cobraron. Igual quedan en la venta
+    // y en el ticket.
     const priceOfLine = (it: any) => {
       const qty = Number(it.quantity) || 0;
       const net = Number(it.subtotal ?? 0);
@@ -1022,12 +1024,15 @@ export async function emitInvoiceCore(
     // que no tiene ningún precio con qué declararse.
     const declarable = (it: any) =>
       priceOfLine(it) > 0 || Number(it.unit_price) > 0;
-    const items = allItems.filter((it: any) =>
-      declarable(it) && !prodMap.get(it.product_id)?.exclude_from_fe);
+    /* La marca «no enviar a Hacienda» solo saca líneas que no se cobraron: ver
+       `services/feExclusion`. */
+    const fuera = (it: any) =>
+      fueraDelComprobante(priceOfLine(it), !!prodMap.get(it.product_id)?.exclude_from_fe);
+    const items = allItems.filter((it: any) => declarable(it) && !fuera(it));
     // Lo que quedó fuera se avisa: si no, el negocio descubre meses después que
     // esas líneas nunca se declararon.
     const sinPrecio = allItems
-      .filter((it: any) => !declarable(it) && !prodMap.get(it.product_id)?.exclude_from_fe)
+      .filter((it: any) => !declarable(it) && !fuera(it))
       .map((it: any) => prodMap.get(it.product_id)?.name ?? it.product_name ?? 'Producto');
     const defaultCabys = String(cfg.default_cabys ?? '').replace(/\D/g, '') || null;
     const lines: FELine[] = items.map((it: any) => {
@@ -1080,12 +1085,12 @@ export async function emitInvoiceCore(
           'Esta factura quedó guardada SIN líneas de detalle, así que no hay qué emitir. '
           + 'No se arregla reintentando: hay que anularla y volver a hacer la venta.');
       }
-      const excluidos = allItems.filter((it: any) => prodMap.get(it.product_id)?.exclude_from_fe).length;
+      const excluidos = allItems.filter((it: any) => fuera(it)).length;
       if (excluidos === allItems.length) {
         return await failFE(
-          `Los ${excluidos} producto(s) de esta factura están marcados «no enviar a Hacienda», `
-          + 'así que no queda ninguna línea para el comprobante. Quitá esa marca en el producto '
-          + 'si sí se debe declarar.');
+          `Los ${excluidos} producto(s) de esta factura se dieron en ₡0 y están marcados `
+          + '«no enviar a Hacienda», así que no queda ninguna línea para el comprobante. '
+          + 'Quitá esa marca en el producto si sí se debe declarar.');
       }
       if (sinPrecio.length > 0) {
         return await failFE(
@@ -1404,7 +1409,10 @@ export async function emitCreditNoteCore(
         const qty = Number(it.quantity) || 0;
         const net = Number(it.subtotal ?? 0);
         const price = qty > 0 && net > 0 ? net / qty : Number(it.unit_price) || 0;
-        return price > 0 && !prodMap.get(it.product_id)?.exclude_from_fe;
+        /* La marca «no enviar a Hacienda» NO se consulta acá: `price > 0` ya
+           deja fuera lo que no se cobró, y una nota que omita una línea que sí
+           se declaró en la factura no cancela el monto completo. */
+        return price > 0;
       })
       .map((it: any) => {
       const p = prodMap.get(it.product_id) ?? {};
@@ -1583,7 +1591,10 @@ hacienda.post('/debit-note', async (c) => {
         const qty = Number(it.quantity) || 0;
         const net = Number(it.subtotal ?? 0);
         const price = qty > 0 && net > 0 ? net / qty : Number(it.unit_price) || 0;
-        return price > 0 && !prodMap.get(it.product_id)?.exclude_from_fe;
+        /* La marca «no enviar a Hacienda» NO se consulta acá: `price > 0` ya
+           deja fuera lo que no se cobró, y una nota que omita una línea que sí
+           se declaró en la factura no cancela el monto completo. */
+        return price > 0;
       })
       .map((it: any) => {
       const p = prodMap.get(it.product_id) ?? {};
@@ -4072,8 +4083,7 @@ hacienda.post('/emit-direct', async (c) => {
     const env = cfg.environment === 'sandbox' ? 'sandbox' : 'production'; // default producción
     const defaultCabys = String(cfg.default_cabys ?? '').replace(/\D/g, '') || null;
 
-    // Excluir de la FE los productos marcados "no enviar a Hacienda" (sin precio).
-    // Se mantienen en la venta (invoice_items) pero NO van en el comprobante.
+    // Productos marcados "no enviar a Hacienda" (ver `fueraDelComprobante`).
     const linePids = [...new Set(rawLines.map((l: any) => l.product_id).filter(Boolean))];
     const excludedFe = new Set<string>();
     if (linePids.length > 0) {
@@ -4081,8 +4091,6 @@ hacienda.post('/emit-direct', async (c) => {
         .select('id, exclude_from_fe').in('id', linePids as string[]);
       for (const p of (exProds ?? []) as any[]) if (p.exclude_from_fe) excludedFe.add(p.id);
     }
-    const feRawLines = rawLines.filter((l: any) =>
-      Number(l.unit_price) > 0 && !(l.product_id && excludedFe.has(l.product_id)));
 
     /**
      * Neto de la línea, ya con sus descuentos.
@@ -4099,6 +4107,11 @@ hacienda.post('/emit-direct', async (c) => {
       if (l.subtotal == null || !Number.isFinite(pedido)) return bruto;
       return Math.round(Math.min(bruto, Math.max(0, pedido)) * 100) / 100;
     };
+
+    /* La marca «no enviar a Hacienda» solo saca líneas que no se cobraron: ver
+       `services/feExclusion`. */
+    const feRawLines = rawLines.filter((l: any) => Number(l.unit_price) > 0
+      && !fueraDelComprobante(netoDe(l), !!l.product_id && excludedFe.has(l.product_id)));
 
     // Normalizar líneas + totales.
     const lines: FELine[] = feRawLines.map((l: any) => {
@@ -4126,11 +4139,25 @@ hacienda.post('/emit-direct', async (c) => {
       if (!demo) return fail(c, `Estos productos no tienen código CABYS: ${nombres}. Asignáselo en el producto.`, 422);
     }
 
-    const subtotal = Math.round(lines.reduce((s, l) => s + l.subtotal, 0) * 100) / 100;
-    const taxAmount = lines.reduce((s, l) => s + Math.round(l.subtotal * (Number(l.iva_rate) / 100) * 100) / 100, 0);
-    const total = Math.round((subtotal + taxAmount) * 100) / 100;
-    // Lo que se rebajó en total (bruto − neto de las líneas que van al comprobante).
-    const discountTotal = Math.round(lines.reduce((s, l) => s + (l.quantity * l.unit_price - l.subtotal), 0) * 100) / 100;
+    /**
+     * LOS TOTALES DE LA FACTURA SON LOS DE LA VENTA, NO LOS DEL COMPROBANTE.
+     *
+     * Se calculaban de `lines` —las líneas que van a Hacienda—, así que
+     * cualquier línea que el comprobante dejara fuera desaparecía también del
+     * total guardado: la venta quedaba registrada por menos de lo que se cobró,
+     * y con ella la caja, el cierre y los reportes. Acá se suman las líneas que
+     * de verdad se vendieron, las mismas que se guardan en `invoice_items`.
+     */
+    const vendidas = rawLines.filter((l: any) =>
+      Number(l.quantity) > 0 && Number(l.unit_price) >= 0);
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+    const subtotal = r2(vendidas.reduce((s: number, l: any) => s + netoDe(l), 0));
+    const taxAmount = vendidas.reduce(
+      (s: number, l: any) => s + r2(netoDe(l) * (Number(l.iva_rate ?? 0) / 100)), 0);
+    const total = r2(subtotal + taxAmount);
+    // Lo que se rebajó en total (bruto − neto de cada línea vendida).
+    const discountTotal = r2(vendidas.reduce(
+      (s: number, l: any) => s + ((Number(l.quantity) || 0) * (Number(l.unit_price) || 0) - netoDe(l)), 0));
 
     // Receptor.
     const receptor = b.customer && (b.customer.identification || b.customer.name)
@@ -4182,8 +4209,7 @@ hacienda.post('/emit-direct', async (c) => {
     }
     if (!inv) throw new Error(invErr?.message ?? 'No se pudo crear la factura');
 
-    const itemRowsFe = rawLines
-      .filter((l: any) => Number(l.quantity) > 0 && Number(l.unit_price) >= 0)
+    const itemRowsFe = vendidas
       .map((l: any) => ({
         invoice_id: inv.id, product_id: l.product_id ?? null,
         product_name: l.name ?? 'Producto',   // snapshot: sobrevive si se borra el producto
