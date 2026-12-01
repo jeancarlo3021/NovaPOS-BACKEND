@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { correrProgramadasHandler } from './facturasProgramadas.js';
 import { ok, fail } from '../utils/response.js';
 import { fetchAndProcessReceivedEmails } from '../services/receivedEmails.js';
 import { despacharPendientes } from './anuncios.js';
@@ -113,6 +114,25 @@ cron.post('/anuncios', anunciosHandler);
 
 cron.get('/fetch-received-emails', handler);
 cron.post('/fetch-received-emails', handler);
+
+/**
+ * FACTURAS PROGRAMADAS: las que se cobran todos los meses igual.
+ *
+ * Saca UNA por programación y por vuelta, nunca un lote: si el cron no corrió
+ * en tres días no salen tres facturas de golpe, sale la que tocaba y la fecha
+ * avanza un período. Un negocio que abre el lunes y se encuentra con seis
+ * facturas emitidas no vuelve a confiar en esto.
+ *
+ * Se puede llamar varias veces al día sin riesgo: cada (programación, fecha)
+ * está protegida por un índice único en la base, así que la segunda llamada no
+ * emite nada. Una vez al día temprano alcanza.
+ */
+const programadasHandler = async (c: any) => {
+  if (!authorized(c)) return fail(c, 'No autorizado', 401);
+  return correrProgramadasHandler(c);
+};
+cron.get('/facturas-programadas', programadasHandler);
+cron.post('/facturas-programadas', programadasHandler);
 
 // Limpieza de demos vencidas. `?debug=1` solo informa qué borraría, sin borrar:
 // conviene mirarlo la primera vez antes de dejarlo suelto.
