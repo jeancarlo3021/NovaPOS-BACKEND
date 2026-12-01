@@ -50,6 +50,20 @@ const ProgramaSchema = z.object({
   is_active: z.boolean().optional(),
 });
 
+/**
+ * El token de la calcomanía NFC.
+ *
+ * Largo y al azar porque va impreso en un tag que cualquiera puede leer: lo
+ * único que protege es que no se pueda adivinar el de OTRO negocio. Que el
+ * dueño del tag lo lea es inevitable y no importa — el sello que pide igual
+ * lo tiene que aprobar el cajero.
+ */
+function nuevoToken(): string {
+  const c = (globalThis.crypto as any);
+  if (c?.randomUUID) return String(c.randomUUID()).replace(/-/g, '');
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+}
+
 /** Dirección pública del alta, a partir del nombre del negocio. */
 function slugDe(nombre: string): string {
   const base = String(nombre ?? '')
@@ -119,7 +133,20 @@ puntos.get('/programa', async (c) => {
       if (sinTabla(error.message)) return ok(c, { programa: null, aviso: SIN_TABLA });
       throw new Error(error.message);
     }
-    return ok(c, { programa: (data ?? [])[0] ?? null });
+    let prog = (data ?? [])[0] ?? null;
+    /**
+     * Los programas creados ANTES de la migración 160 no tienen token de tag.
+     * Se les genera al leerlos, una sola vez: pedirle al negocio que «vuelva a
+     * guardar» para habilitar una función nueva es hacerle hacer un trámite
+     * que el sistema puede hacer solo.
+     */
+    if (prog && !(prog as any).stamp_token) {
+      const { data: conToken } = await db.from('loyalty_programs')
+        .update({ stamp_token: nuevoToken() })
+        .eq('id', (prog as any).id).eq('tenant_id', tenantId).select().single();
+      if (conToken) prog = conToken;
+    }
+    return ok(c, { programa: prog });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
@@ -145,6 +172,9 @@ puntos.put('/programa', async (c) => {
     const { data, error } = await db.from('loyalty_programs').insert({
       tenant_id: tenantId,
       public_slug: slugDe((t as any)?.name ?? 'tarjeta'),
+      /* El token del tag NFC, aparte del slug del alta: si clonan la
+         calcomanía se rota este y el QR del alta sigue sirviendo. */
+      stamp_token: nuevoToken(),
       ...parsed.data,
     }).select().single();
     if (error) {
@@ -440,6 +470,92 @@ puntos.post('/tarjetas/:id/canjear', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+// ══════════════════════════════════════════════════════════════════════════
+// SELLOS PEDIDOS DESDE EL TAG — los aprueba la caja.
+// ══════════════════════════════════════════════════════════════════════════
+
+/** Un pendiente con la tarjeta a la que pertenece, listo para la pantalla. */
+const conTarjeta = (p: any, card: any, prog: any) => ({
+  id: p.id, source: p.source, created_at: p.created_at,
+  card_id: p.card_id,
+  code: card?.code ?? '—',
+  nombre: card?.holder_name ?? null,
+  estado: card && prog ? estadoDeTarjeta(prog as Programa, card) : null,
+});
+
+// GET /pendientes — lo que está esperando aprobación.
+puntos.get('/pendientes', async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    const { data, error } = await db.from('loyalty_pending_stamps')
+      .select('*').eq('tenant_id', tenantId).eq('status', 'pendiente')
+      .order('created_at', { ascending: false }).limit(50);
+    if (error) {
+      /* Sin la migración 160 no hay sellado por tag: no es un error, es que la
+         función todavía no existe. La caja no tiene que enterarse. */
+      if (/loyalty_pending_stamps|stamp_token/.test(error.message ?? '')) return ok(c, []);
+      throw new Error(error.message);
+    }
+    const filas = (data ?? []) as any[];
+    if (filas.length === 0) return ok(c, []);
+
+    const prog = await programaDe(tenantId);
+    const { data: cards } = await db.from('loyalty_cards')
+      .select('*').in('id', filas.map(f => f.card_id));
+    const porId = new Map((cards ?? []).map((x: any) => [x.id, x]));
+    return ok(c, filas.map(f => conTarjeta(f, porId.get(f.card_id), prog)));
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+/**
+ * POST /pendientes/:id — { aprobar: boolean }
+ *
+ * Aprobar suma el sello de verdad; rechazar lo descarta. Las dos cosas cierran
+ * el pendiente, porque un pendiente que queda abierto vuelve a aparecer en la
+ * pantalla del próximo cajero y nadie sabe si ya se atendió.
+ */
+puntos.post('/pendientes/:id', async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    const { aprobar } = await c.req.json().catch(() => ({ aprobar: true } as any));
+    const { data: p } = await db.from('loyalty_pending_stamps')
+      .select('*').eq('id', c.req.param('id')).eq('tenant_id', tenantId).maybeSingle();
+    if (!p) return fail(c, 'Ese sello ya no está pendiente.', 404);
+    if ((p as any).status !== 'pendiente') {
+      return fail(c, `Ese sello ya estaba ${(p as any).status}.`, 409);
+    }
+
+    if (aprobar === false) {
+      await db.from('loyalty_pending_stamps').update({
+        status: 'rechazado', approved_by: c.get('userId'), approved_at: new Date().toISOString(),
+      }).eq('id', (p as any).id);
+      return ok(c, { rechazado: true });
+    }
+
+    const prog = await programaDe(tenantId);
+    if (!prog) return fail(c, 'No hay un programa activo.', 409);
+    const { data: card } = await db.from('loyalty_cards')
+      .select('*').eq('id', (p as any).card_id).maybeSingle();
+    if (!card) return fail(c, 'La tarjeta ya no existe.', 404);
+
+    const r = await mover(tenantId, card, prog, {
+      kind: 'gana', amount: 1,
+      note: (p as any).source === 'nfc' ? 'Sello pedido desde el tag' : 'Sello pedido desde el QR',
+      created_by: c.get('userId'),
+    });
+    await db.from('loyalty_pending_stamps').update({
+      status: 'aprobado', approved_by: c.get('userId'), approved_at: new Date().toISOString(),
+    }).eq('id', (p as any).id);
+
+    const fresca = { ...(card as any), [prog.mode === 'sellos' ? 'stamps' : 'points']: r.saldo };
+    return ok(c, {
+      aprobado: true, saldo: r.saldo,
+      code: (card as any).code,
+      estado: estadoDeTarjeta(prog as Programa, fresca),
+    });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
 // ── GET /resumen — cómo va el programa ────────────────────────────────────
 puntos.get('/resumen', async (c) => {
   try {
@@ -665,6 +781,133 @@ puntosPublico.post('/alta/:slug', async (c) => {
     const { data: t } = await db.from('tenants')
       .select('name').eq('id', (prog as any).tenant_id).maybeSingle();
     return ok(c, paraElCliente(prog, card, String((t as any)?.name ?? '')), 201);
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+// ── EL TAG DEL MOSTRADOR ──────────────────────────────────────────────────
+
+/**
+ * GET /tarjeta/sellar/:token — lo que abre la calcomanía NFC.
+ *
+ * El tag lleva esta dirección adentro y nada más. El iPhone (del XS en
+ * adelante) y Android la abren solos, sin instalar nada: por eso un NTAG215 de
+ * treinta centavos alcanza, y por eso NO se usa Web NFC —que existe solo en
+ * Chrome de Android y dejaría fuera a todos los iPhone—.
+ */
+puntosPublico.get('/sellar/:token', async (c) => {
+  try {
+    const { data: prog, error } = await db.from('loyalty_programs')
+      .select('*').eq('stamp_token', c.req.param('token')).eq('is_active', true).maybeSingle();
+    if (error && /stamp_token/.test(error.message ?? '')) {
+      return fail(c, 'El sellado por tag todavía no está habilitado en este sistema.', 409);
+    }
+    if (!prog) return fail(c, 'Esta calcomanía no corresponde a ningún programa activo.', 404);
+    const { data: t } = await db.from('tenants')
+      .select('name').eq('id', (prog as any).tenant_id).maybeSingle();
+    return ok(c, {
+      negocio: String((t as any)?.name ?? ''),
+      nombre: (prog as any).name,
+      modo: (prog as any).mode,
+      meta: metaDe(prog as Programa),
+      premio: (prog as any).reward_text,
+      diseno: (prog as any).design ?? {},
+    });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+/**
+ * POST /tarjeta/sellar/:token — { codigo }
+ *
+ * NO suma el sello: lo deja PENDIENTE para que el cajero lo apruebe.
+ *
+ * Un NTAG215 es estático —manda siempre la misma dirección—, así que nada
+ * impide tocarlo diez veces en la fila ni copiarlo. El tag ahorra el tecleo
+ * del código, que es lo lento; la persona sigue siendo la que decide, que es
+ * lo que no se puede delegar en una calcomanía de treinta centavos.
+ */
+puntosPublico.post('/sellar/:token', async (c) => {
+  try {
+    const { data: prog } = await db.from('loyalty_programs')
+      .select('*').eq('stamp_token', c.req.param('token')).eq('is_active', true).maybeSingle();
+    if (!prog) return fail(c, 'Esta calcomanía no corresponde a ningún programa activo.', 404);
+
+    const b = await c.req.json().catch(() => ({} as any));
+    const codigo = normalizarCodigo(b?.codigo);
+    if (!codigoPosible(codigo)) {
+      return fail(c, 'Ese código de tarjeta no existe. Revisalo: los códigos no llevan O, I, S, B ni los números 0, 1 y 5.', 404);
+    }
+    const { data: card } = await db.from('loyalty_cards')
+      .select('*').eq('program_id', (prog as any).id).eq('code', codigo)
+      .eq('is_active', true).maybeSingle();
+    if (!card) return fail(c, `No hay ninguna tarjeta con el código ${codigo} en este negocio.`, 404);
+
+    /**
+     * EL FRENO ENTRE TOQUES.
+     *
+     * Sin esto, alguien toca el tag, el cajero aprueba, y vuelve a tocar: dos
+     * sellos por una compra. Los minutos los decide el negocio; por omisión
+     * tres, que es más de lo que tarda una fila y menos de lo que tarda una
+     * visita de verdad.
+     */
+    const minutos = Math.max(0, Number((prog as any).stamp_cooldown_min ?? 3));
+    if (minutos > 0) {
+      const desde = new Date(Date.now() - minutos * 60_000).toISOString();
+      const { data: reciente } = await db.from('loyalty_movements')
+        .select('created_at').eq('card_id', (card as any).id).eq('kind', 'gana')
+        .gte('created_at', desde).limit(1);
+      if ((reciente ?? []).length > 0) {
+        return fail(c, `Esta tarjeta ya se selló hace menos de ${minutos} minuto(s). `
+          + 'Si de verdad es otra compra, pedile al cajero que te lo ponga a mano.', 429);
+      }
+    }
+
+    const { data: pedido, error } = await db.from('loyalty_pending_stamps').insert({
+      tenant_id: (prog as any).tenant_id, program_id: (prog as any).id,
+      card_id: (card as any).id,
+      source: String(b?.source ?? 'nfc') === 'qr' ? 'qr' : 'nfc',
+    }).select('id').single();
+
+    if (error) {
+      /* El índice único de «un pendiente por tarjeta»: ya pidió uno y está
+         esperando. No es un error — es la respuesta correcta. */
+      if (/loyalty_pending_uno_por_tarjeta|duplicate|unique/i.test(error.message ?? '')) {
+        return ok(c, {
+          ya_pedido: true,
+          codigo: (card as any).code,
+          estado: estadoDeTarjeta(prog as Programa, card as any),
+          mensaje: 'Ya pediste tu sello: mostrale esta pantalla al cajero.',
+        });
+      }
+      if (/loyalty_pending_stamps/.test(error.message ?? '')) {
+        return fail(c, 'El sellado por tag todavía no está habilitado en este sistema.', 409);
+      }
+      throw new Error(error.message);
+    }
+
+    return ok(c, {
+      pedido_id: (pedido as any).id,
+      codigo: (card as any).code,
+      nombre: (card as any).holder_name ?? null,
+      estado: estadoDeTarjeta(prog as Programa, card as any),
+      mensaje: 'Listo: mostrale esta pantalla al cajero para que te lo apruebe.',
+    }, 201);
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+/** GET /tarjeta/pedido/:id — el cliente mira si ya se lo aprobaron. */
+puntosPublico.get('/pedido/:id', async (c) => {
+  try {
+    const { data: p } = await db.from('loyalty_pending_stamps')
+      .select('status, card_id').eq('id', c.req.param('id')).maybeSingle();
+    if (!p) return fail(c, 'Ese pedido ya no existe.', 404);
+    const { data: card } = await db.from('loyalty_cards')
+      .select('*').eq('id', (p as any).card_id).maybeSingle();
+    const { data: prog } = await db.from('loyalty_programs')
+      .select('*').eq('id', (card as any)?.program_id ?? '').maybeSingle();
+    return ok(c, {
+      estado_pedido: (p as any).status,
+      estado: card && prog ? estadoDeTarjeta(prog as Programa, card as any) : null,
+    });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
