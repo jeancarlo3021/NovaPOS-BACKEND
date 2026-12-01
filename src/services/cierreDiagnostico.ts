@@ -279,6 +279,26 @@ export function revisarCierre(c: CierreParaRevisar): RevisionCierre {
     : null;
 
   /**
+   * UNA EVIDENCIA CUYO MÉTODO CUADRA NO EXPLICA EL HUECO.
+   *
+   * A una caja con ₡20.000 de menos en efectivo y el SINPE cuadrado al colón se
+   * le proponía un abono de ₡20.000 cobrado por SINPE, solo porque el monto
+   * coincidía. No puede ser: si ese abono estuviera mal, el SINPE no cuadraría.
+   * El monto que calza es una pista, no una prueba, y hacer perder media hora
+   * revisando algo que ya está bien le quita crédito a las que sí sirven.
+   *
+   * Así que la pista se degrada —no se borra: la coincidencia sigue siendo real
+   * y la persona puede saber algo que el sistema no—.
+   */
+  const metodoYaCuadra = (metodo: string): boolean => {
+    if (!porMetodoDisponible) return false;
+    const m = porMetodo.find(x => x.metodo === metodo);
+    return !!m && Math.abs(m.desvio) <= IGUAL;
+  };
+  const castigo = (metodoDeLaLinea: string | undefined) =>
+    metodoDeLaLinea && metodoYaCuadra(metodoDeLaLinea) ? 25 : 0;
+
+  /**
    * SE CERRÓ SIN CONTAR: se dice y se termina.
    *
    * Lo contado en cero con un turno entero esperado no es un faltante que haya
@@ -312,7 +332,7 @@ export function revisarCierre(c: CierreParaRevisar): RevisionCierre {
           : (v.method === 'cash'
             ? 'Si esa venta se cobró dos veces, o se registró después de contar, la plata está de más en la gaveta.'
             : `Está anotada en ${m} pero la plata aparece en la gaveta: lo más probable es que el cliente pagara en efectivo y se marcara ${m}.`),
-        peso: de ? 92 : 90,
+        peso: (de ? 92 : 90) - castigo(m),
       });
     }
     for (const [a, b] of pares) {
@@ -382,7 +402,7 @@ export function revisarCierre(c: CierreParaRevisar): RevisionCierre {
         porque: `${a.cliente ?? 'Un cliente'} abonó ${money(n(a.amount))} en ${nombreMetodo(a.method)}`
           + `${a.numero ? ` sobre ${a.numero}` : ''}, y ${etiqueta(de).toLowerCase()} es ${money(monto)}.`,
         revisar: 'Los abonos son plata que entra al cajón sin una venta detrás. Comprobá que ese abono se registró en la caja de este turno y con el medio con que de verdad se cobró.',
-        peso: 82,
+        peso: 82 - castigo(nombreMetodo(a.method)),
       });
     }
 

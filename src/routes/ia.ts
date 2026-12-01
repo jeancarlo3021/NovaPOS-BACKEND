@@ -7,7 +7,6 @@ import { sugerirCabys } from './cabys.js';
 import { planFeatureLabels } from '../services/emailService.js';
 import { armarCierre, diferenciaGuardada } from '../services/cierreArmado.js';
 import { revisarCierre, type Pista } from '../services/cierreDiagnostico.js';
-import { endOfDay } from '../utils/dateRange.js';
 
 /**
  * Las funciones de IA del sistema, hoy en MODO DEMOSTRACIÓN (ver services/ia.ts).
@@ -415,9 +414,27 @@ ia.post('/preguntar', async (c) => {
      */
     if (esCierre) {
       const COLS = 'id, closing_date, opening_date, opening_amount, closing_amount, notes';
+      /**
+       * `closing_date` ESTÁ EN UTC. `invoices.issued_at`, NO.
+       *
+       * Las dos convenciones viven en la misma base: la factura guarda el reloj
+       * de pared de Costa Rica (17:01 es 17:01) y el cierre guarda UTC de
+       * verdad (`new Date().toISOString()`). Filtrando el cierre con el día
+       * pelado —como se filtran las ventas— la ventana se corre seis horas: a
+       * «el cierre de ayer» le contestaba con el de anteayer, porque un turno
+       * que cerró a las 7 de la noche quedó grabado a la 1 de la mañana del día
+       * siguiente en UTC.
+       *
+       * Costa Rica no mueve la hora en ninguna época del año, así que las seis
+       * horas son exactas y no hay nada que recalcular.
+       */
+      const utcDelDiaCR = (dia: string, finDelDia = false) => {
+        const t = new Date(`${dia}T06:00:00.000Z`).getTime();
+        return new Date(finDelDia ? t + 86_400_000 - 1 : t).toISOString();
+      };
       const q: any = await db.from('cash_sessions').select(COLS)
         .eq('tenant_id', tenantId).eq('status', 'closed')
-        .gte('closing_date', `${desde}T00:00:00`).lte('closing_date', endOfDay(hasta)!)
+        .gte('closing_date', utcDelDiaCR(desde)).lte('closing_date', utcDelDiaCR(hasta, true))
         .order('closing_date', { ascending: false }).limit(60);
       let cajas = (q.data ?? []) as any[];
       /* Si en el período que nombró la pregunta no hay ninguna caja cerrada, se
@@ -471,7 +488,10 @@ ia.post('/preguntar', async (c) => {
       }
       const rev = revisarCierre(armado.detalle);
       const d = armado.detalle as any;
-      const cajero = String(d.cashier_name ?? '').trim();
+      /* El cierre guarda como cajero el correo cuando no hay alias ni nombre.
+         Un correo entero en la respuesta no le dice más a nadie y es un dato
+         personal en una pantalla que se comparte en una captura. */
+      const cajero = String(d.cashier_name ?? '').trim().split('@')[0];
       const abs = Math.abs(rev.diferencia);
 
       if (rev.signo === 'cuadra') {
@@ -497,8 +517,25 @@ ia.post('/preguntar', async (c) => {
             })
         : [];
 
+      /**
+       * LO QUE SE REPITE NO ES UN ERROR DEL TURNO.
+       *
+       * «La Central» cerró tres días seguidos con un faltante de exactamente
+       * ₡15.000, que es su fondo de caja. Diagnosticar el lunes y callarse eso
+       * es contestar la pregunta chica: lo que hay que decirle es que no se le
+       * perdió plata el lunes, es que así se está cerrando todos los días.
+       */
+      const mismoMonto = descuadradas.filter(s2 => Math.abs(Math.abs(s2.dif!) - abs) <= 0.5);
+      const patron = mismoMonto.length >= 3
+        ? `Esto no pasó solo ese día: ${mismoMonto.length} de las cajas cerradas ${etiqueta} quedaron con `
+          + `exactamente ${money(abs)} de ${rev.signo === 'falta' ? 'faltante' : 'sobrante'}`
+          + `${mismoMonto.every(s2 => (s2.dif! < 0) === (rev.diferencia < 0)) ? '' : ' (unas para un lado y otras para el otro)'}. `
+          + 'Un monto que se repite igual no es un descuido de un turno: es algo que se está haciendo siempre de la misma forma.'
+        : '';
+
       const comoPista = (pz: Pista) => `• ${pz.titulo}\n  ${pz.porque}\n  Qué revisar: ${pz.revisar}`;
       const detalle = [
+        patron,
         lineasMetodo.length > 0 ? `Método por método:\n${lineasMetodo.join('\n')}` : '',
         /* Tres pistas, no todas. Una lista de diez convierte «dónde está el
            error» en otra cosa que nadie lee. */
