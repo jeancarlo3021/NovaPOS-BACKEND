@@ -7111,8 +7111,25 @@ admin.get('/infra-usage', async (c) => {
       return ok(c, { ...cacheInfra.datos, desde_cache: true });
     }
     const datos = await medirInfraestructura({ refrescar: refrescar });
-    cacheInfra = { en: Date.now(), datos };
-    return ok(c, { ...datos, desde_cache: false });
+    /**
+     * El consumo de Resend va en la misma respuesta.
+     *
+     * Es la pantalla donde se decide si hay que pagar un servicio, y el correo
+     * es uno de los tres que se pagan. Y es una consulta barata contra nuestra
+     * propia tabla: no justifica otra pantalla ni otra llamada.
+     *
+     * Si falla, no tumba la medición: se devuelve el resto con el motivo.
+     */
+    let resend: any;
+    try {
+      const { usoResend } = await import('../services/resendUso.js');
+      resend = await usoResend();
+    } catch (e: any) {
+      resend = { disponible: false, error: e?.message ?? 'No se pudo contar los correos' };
+    }
+    const completo = { ...datos, resend };
+    cacheInfra = { en: Date.now(), datos: completo };
+    return ok(c, { ...completo, desde_cache: false });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 

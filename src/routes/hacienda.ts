@@ -3023,6 +3023,9 @@ async function sendComprobanteEmail(to: string, i: {
 
   await sendEmail({
     to,
+    /* Para el contador de consumo de Resend: este es el correo de más volumen
+       del sistema, y sin el negocio no se sabe a quién se le va la cuota. */
+    tenantId: ctx?.tenantId ?? null, kind: 'comprobante',
     subject: comprobanteEmailAsunto(datos),
     html: comprobanteEmailHtml(datos),
     // Si el cliente responde, que le llegue al negocio y no a la cuenta del sistema.

@@ -31,6 +31,41 @@ export interface SendEmailInput {
   html: string;
   replyTo?: string;
   attachments?: Array<{ filename: string; content: string /* base64 */ }>;
+  /**
+   * De qué negocio es este correo y para qué era.
+   *
+   * Es solo para el registro de consumo (`email_sends`): el plan de Resend
+   * tiene un tope mensual y otro diario, y sin saber a quién se le va la cuota
+   * no hay forma de decidir si hay que pagar el plan o cortarle los avisos a
+   * alguien. Opcional: un correo sin esto se cuenta igual, sin dueño.
+   */
+  tenantId?: string | null;
+  kind?: string | null;
+}
+
+/**
+ * ANOTA EL ENVÍO, pase lo que pase.
+ *
+ * No se espera y no puede fallar hacia afuera: el registro de consumo no vale
+ * lo que vale un correo. Si la tabla no existe todavía (migración 156), se
+ * ignora en silencio —el correo ya salió, que es lo que importaba—.
+ */
+function anotarEnvio(input: SendEmailInput, resultado: { id?: string; error?: string }): void {
+  const destinatarios = Array.isArray(input.to) ? input.to.length : 1;
+  void (async () => {
+    try {
+      const { db } = await import('../db/client.js');
+      await db.from('email_sends').insert({
+        tenant_id: input.tenantId ?? null,
+        kind: input.kind ?? null,
+        recipients: destinatarios,
+        subject: String(input.subject ?? '').slice(0, 200),
+        resend_id: resultado.id ?? null,
+        ok: !resultado.error,
+        error: resultado.error ? String(resultado.error).slice(0, 500) : null,
+      });
+    } catch { /* sin tabla todavía, o la base no contesta: el correo ya salió */ }
+  })();
 }
 
 export async function sendEmail(input: SendEmailInput): Promise<{ id: string }> {
@@ -52,7 +87,13 @@ export async function sendEmail(input: SendEmailInput): Promise<{ id: string }> 
     replyTo: input.replyTo,
     attachments,
   });
-  if (error) throw new Error(error.message || 'Error al enviar el correo');
+  if (error) {
+    /* El fallido se anota también: un correo que no salió por cuota agotada es
+       el dato más importante del registro. */
+    anotarEnvio(input, { error: error.message || 'Error al enviar el correo' });
+    throw new Error(error.message || 'Error al enviar el correo');
+  }
+  anotarEnvio(input, { id: data?.id ?? '' });
   return { id: data?.id ?? '' };
 }
 

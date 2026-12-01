@@ -101,7 +101,7 @@ email.post('/report', async (c) => {
 
     let sent = 0;
     for (const r of recipients) {
-      try { await sendEmail({ to: r, subject: String(b.subject ?? title), html, attachments }); sent++; }
+      try { await sendEmail({ to: r, subject: String(b.subject ?? title), html, attachments, tenantId, kind: 'comprobante' }); sent++; }
       catch { /* seguir con los demás */ }
     }
     return ok(c, { sent });
@@ -114,7 +114,7 @@ email.post('/test', async (c) => {
     const { to } = await c.req.json();
     if (!to) return fail(c, 'Falta el destinatario (to)', 422);
     const r = await sendEmail({
-      to,
+      to, kind: 'prueba',
       subject: 'Correo de prueba · ColónClick',
       html: '<p>¡Funciona! Este es un correo de prueba enviado con Resend.</p>',
     });
@@ -183,7 +183,7 @@ email.post('/invoice/:id', async (c) => {
       total: Number((inv as any).total ?? 0),
     });
 
-    const r = await sendEmail({ to: recipient, subject: `Comprobante ${(inv as any).invoice_number ?? ''} · ${bn}`, html });
+    const r = await sendEmail({ to: recipient, subject: `Comprobante ${(inv as any).invoice_number ?? ''} · ${bn}`, html, tenantId, kind: 'comprobante' });
     return ok(c, { id: r.id, to: recipient });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
@@ -196,7 +196,7 @@ email.post('/welcome', async (c) => {
     if (!to) return fail(c, 'Falta el destinatario (to)', 422);
     const bn = await businessName(tenantId);
     const html = welcomeEmailHtml({ fullName: full_name ?? '', businessName: bn, username: username ?? to });
-    const r = await sendEmail({ to, subject: `Bienvenido a ${bn}`, html });
+    const r = await sendEmail({ to, subject: `Bienvenido a ${bn}`, html, tenantId, kind: 'bienvenida' });
     return ok(c, { id: r.id });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
@@ -225,7 +225,7 @@ email.post('/payment-receipt', async (c) => {
       nextBilling: b.next_billing,
       notes: b.notes,
     });
-    const r = await sendEmail({ to, subject: `Comprobante de pago · ${bn}`, html });
+    const r = await sendEmail({ to, subject: `Comprobante de pago · ${bn}`, html, tenantId, kind: 'recibo' });
     return ok(c, { id: r.id, to });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
@@ -251,7 +251,7 @@ email.post('/payment-reminder', async (c) => {
       endsAt,
       daysLeft,
     });
-    const r = await sendEmail({ to, subject: `Recordatorio de pago · ${bn}`, html });
+    const r = await sendEmail({ to, subject: `Recordatorio de pago · ${bn}`, html, tenantId, kind: 'cobro' });
     return ok(c, { id: r.id, to });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
@@ -285,7 +285,7 @@ email.post('/new-business', async (c) => {
       maxOrders: plan?.max_orders ?? null,
       features,
     });
-    const r = await sendEmail({ to, subject: `Bienvenido · ${bn}`, html });
+    const r = await sendEmail({ to, subject: `Bienvenido · ${bn}`, html, tenantId, kind: 'bienvenida' });
     return ok(c, { id: r.id, to });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
