@@ -23,7 +23,11 @@ CREATE TABLE IF NOT EXISTS public.recurring_invoices (
   -- Las líneas, copiadas: [{ product_id?, name, quantity, unit_price, iva_rate,
   -- cabys_code?, unit?, discount_percent? }]
   items         JSONB NOT NULL,
-  document_type TEXT NOT NULL DEFAULT 'factura_electronica',
+  -- 'ticket' = tiquete CORRIENTE: una venta normal, que no va a Hacienda. Es el
+  -- que usa el 98% de las ventas del sistema y el único que sirve en un negocio
+  -- sin facturación electrónica, así que es el valor por omisión. Los otros dos
+  -- son 'factura_electronica' y 'tiquete_electronico'.
+  document_type TEXT NOT NULL DEFAULT 'ticket',
   payment_method TEXT NOT NULL DEFAULT 'credit',
   notes         TEXT,
 
@@ -117,6 +121,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS recurring_runs_una_por_fecha
 COMMENT ON TABLE public.recurring_invoices IS
   'Facturas que salen solas cada cierto tiempo (alquileres, cuotas, mantenimientos).';
 COMMENT ON COLUMN public.recurring_invoices.auto_emit IS
-  'FALSE = se crea la factura y espera revisión. TRUE = se manda a Hacienda sola.';
+  'Solo aplica a los comprobantes electrónicos. FALSE = se crea la factura y '
+  'espera revisión. TRUE = se manda a Hacienda sola. En un tiquete corriente '
+  'no significa nada y se guarda en FALSE.';
 COMMENT ON COLUMN public.recurring_invoices.day_of_month IS
   '0 = el último día del mes. 1-31 se recorta al último día que exista.';

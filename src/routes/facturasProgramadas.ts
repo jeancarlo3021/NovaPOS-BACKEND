@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { db } from '../db/client.js';
 import { ok, fail } from '../utils/response.js';
 import { primeraFecha, siguienteFecha, FRECUENCIAS, type Frecuencia } from '../services/facturasProgramadas.js';
-import { correrUna, correrProgramadas, diaCR } from '../services/correrProgramadas.js';
+import { correrUna, correrProgramadas, diaCR, ELECTRONICOS } from '../services/correrProgramadas.js';
 
 /**
  * FACTURAS PROGRAMADAS. Ver migración 157.
@@ -33,7 +33,16 @@ const ProgramacionSchema = z.object({
   customer_id: z.string().optional().nullable(),
   customer_name: z.string().optional().nullable(),
   items: z.array(LineaSchema).min(1),
-  document_type: z.enum(['factura_electronica', 'tiquete_electronico']).optional().default('factura_electronica'),
+  /**
+   * Qué comprobante sale.
+   *
+   * `ticket` es el tiquete CORRIENTE: una venta normal, que no va a Hacienda.
+   * Es el que usa el 98% de las ventas del sistema, y el único que sirve para
+   * un negocio sin facturación electrónica. Por eso es el valor por omisión:
+   * lo que no se dice es lo que casi todos necesitan.
+   */
+  document_type: z.enum(['ticket', 'factura_electronica', 'tiquete_electronico'])
+    .optional().default('ticket'),
   payment_method: z.string().optional().default('credit'),
   notes: z.string().max(500).optional().nullable(),
   frequency: z.enum(['semanal', 'quincenal', 'mensual', 'bimensual', 'trimestral', 'anual']).optional().default('mensual'),
@@ -104,13 +113,19 @@ facturasProgramadas.post('/', async (c) => {
       ? pedida
       : primeraFecha(p.frequency as Frecuencia, hoy, p.day_of_month);
 
+    /**
+     * «Mandarla a Hacienda sola» no significa nada en una venta corriente, y
+     * dejarlo encendido haría que la pantalla prometa algo que no pasa. Se
+     * apaga acá, en el servidor, no solo en la pantalla.
+     */
+    const electronico = ELECTRONICOS.has(p.document_type);
     const row = {
       tenant_id: tenantId, created_by: c.get('userId'),
       name: p.name, customer_id: p.customer_id ?? null, customer_name: p.customer_name ?? null,
       items: p.items, document_type: p.document_type, payment_method: p.payment_method,
       notes: p.notes ?? null, frequency: p.frequency, day_of_month: p.day_of_month ?? null,
       next_run: next, end_on: p.end_on || null, max_runs: p.max_runs ?? null,
-      auto_emit: p.auto_emit, discount_stock: p.discount_stock, status: 'active',
+      auto_emit: electronico && p.auto_emit, discount_stock: p.discount_stock, status: 'active',
     };
     const { data, error } = await db.from('recurring_invoices').insert(row).select().single();
     if (error) {
@@ -140,6 +155,9 @@ facturasProgramadas.put('/:id', async (c) => {
       if (p[k] !== undefined) cambios[k] = p[k];
     }
     if (p.end_on !== undefined) cambios.end_on = p.end_on || null;
+    /* Si el comprobante pasa a corriente, «mandarla sola» deja de aplicar. */
+    const tipoFinal = String(p.document_type ?? (antes as any).document_type);
+    if (!ELECTRONICOS.has(tipoFinal)) cambios.auto_emit = false;
 
     /**
      * Si cambió el ritmo, la próxima se recalcula desde HOY.

@@ -2,8 +2,18 @@
  * EL QUE SACA LAS FACTURAS PROGRAMADAS.
  *
  * Las reglas de CUÁNDO están en `facturasProgramadas.ts`, que es lógica pura y
- * se prueba sola. Acá está el QUÉ: crear la factura, emitirla si corresponde, y
+ * se prueba sola. Acá está el QUÉ: crear la venta, emitirla si corresponde, y
  * anotar lo que pasó.
+ *
+ * ── Sirve con y sin facturación electrónica ───────────────────────────────
+ *
+ * Nació atada a Hacienda: los únicos comprobantes que sabía sacar eran la
+ * factura y el tiquete ELECTRÓNICOS. Pero el 98% de las ventas del sistema son
+ * tiquetes corrientes, y un alquiler que se cobra todos los meses es lo mismo
+ * tenga el negocio facturación electrónica o no. Ahora el tipo `ticket` saca
+ * una venta normal: queda registrada, aparece en los reportes y, si es a
+ * crédito, entra a cuentas por cobrar. Lo único que no hace es ir a Hacienda,
+ * porque no tiene que ir.
  *
  * ── Lo que protege de la peor falla ────────────────────────────────────────
  *
@@ -26,6 +36,7 @@ import { queHacerHoy, siguienteFecha, type Frecuencia, type ProgramacionParaCorr
 import { nextInvoiceNumber } from '../routes/invoices.js';
 import { emitInvoiceCore } from '../routes/hacienda.js';
 import { descontarVenta } from './ventaStock.js';
+import { createReceivable } from '../routes/accountsReceivable.js';
 
 /** Día de Costa Rica, que es el calendario con el que factura el negocio. */
 export const diaCR = (d: Date = new Date()) =>
@@ -35,6 +46,12 @@ export const diaCR = (d: Date = new Date()) =>
 const relojCR = () => new Date(Date.now() - 6 * 3600 * 1000).toISOString().replace('Z', '');
 
 const r2 = (n: number) => Math.round(Number(n || 0) * 100) / 100;
+const money = (n: number) => `₡${Math.round(Number(n) || 0).toLocaleString('es-CR')}`;
+
+/** Los comprobantes que van a Hacienda. El resto es una venta corriente. */
+export const ELECTRONICOS = new Set([
+  'factura_electronica', 'tiquete_electronico', 'factura_compra', 'factura_exportacion',
+]);
 
 export interface ResultadoVuelta {
   programacion_id: string;
@@ -216,10 +233,44 @@ export async function correrUna(
     }
   }
 
-  /* ── 3) Emitir, si así se pidió ────────────────────────────────────────── */
+  /* ── 3) Cuenta por cobrar, si la venta es a crédito ────────────────────── */
+  /**
+   * Sin esto, una programación de alquiler a crédito no aparecía en «cuánto me
+   * deben»: la factura existía y el saldo no, así que el cobro quedaba en la
+   * cabeza de alguien. Un fallo acá no tumba la venta —el comprobante ya
+   * existe— pero sí queda dicho en el resultado, porque una cuenta por cobrar
+   * que falta es plata que nadie va a ir a cobrar.
+   */
+  let avisoCxC = '';
+  if (String(p.payment_method ?? '') === 'credit') {
+    try {
+      const dias = Number(p.credit_days) > 0 ? Number(p.credit_days) : 30;
+      await createReceivable(p.tenant_id, {
+        customer_id: p.customer_id ?? null, customer_name: p.customer_name ?? null,
+        invoice_id: inv.id, invoice_number: inv.invoice_number,
+        total_amount: total,
+        due_date: new Date(Date.now() + dias * 86_400_000).toISOString().slice(0, 10),
+        source: 'manual', notes: `Factura programada: ${p.name}`,
+      });
+    } catch (e: any) {
+      avisoCxC = ` OJO: no se pudo crear la cuenta por cobrar (${e?.message ?? 'error'}), `
+        + 'así que este saldo no aparece en lo que te deben.';
+      console.warn('[programadas] cuenta por cobrar:', e?.message);
+    }
+  }
+
+  /* ── 4) Emitir, si corresponde ─────────────────────────────────────────── */
+  const esElectronico = ELECTRONICOS.has(String(p.document_type ?? ''));
   let resultado: 'emitida' | 'creada' = 'creada';
-  let detalle = `Factura ${inv.invoice_number} creada. No se envió a Hacienda: la programación está en «revisar antes de enviar».`;
-  if (p.auto_emit) {
+  /**
+   * Un tiquete corriente NO va a Hacienda, y decirlo así —en vez de «no se
+   * envió»— evita que alguien lo lea como un fallo y se ponga a buscar qué
+   * pasó. No se envía porque no tiene que enviarse.
+   */
+  let detalle = esElectronico
+    ? `Factura ${inv.invoice_number} creada. No se envió a Hacienda: la programación está en «revisar antes de enviar».`
+    : `Venta ${inv.invoice_number} registrada por ${money(total)}. Es un tiquete corriente: no va a Hacienda.`;
+  if (esElectronico && p.auto_emit) {
     const res = await emitInvoiceCore(contextoDeCron(), p.tenant_id, inv.id, {});
     const leido = await leerRespuesta(res);
     if (leido.ok) {
@@ -238,7 +289,9 @@ export async function correrUna(
     }
   }
 
-  /* ── 4) Avanzar la fecha y anotar ──────────────────────────────────────── */
+  detalle += avisoCxC;
+
+  /* ── 5) Avanzar la fecha y anotar ──────────────────────────────────────── */
   const proxima = decision.proxima;
   const terminada = decision.ultima;
   await db.from('recurring_invoice_runs').update({
