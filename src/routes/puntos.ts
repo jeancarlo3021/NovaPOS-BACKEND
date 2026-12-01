@@ -471,6 +471,59 @@ puntos.post('/tarjetas/:id/canjear', async (c) => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
+// GOOGLE WALLET — la tarjeta dentro de la billetera del teléfono.
+// ══════════════════════════════════════════════════════════════════════════
+
+/**
+ * GET /wallet/estado — ¿está configurado, y si no, qué falta?
+ *
+ * Con el nombre exacto de cada variable: quien lee esto está parado frente a
+ * un `.env` y necesita saber qué línea escribir, no «falta configuración».
+ */
+puntos.get('/wallet/estado', async (c) => {
+  try {
+    const { estadoWallet } = await import('../services/walletGoogle.js');
+    const e = estadoWallet();
+    const prog = await programaDe(c.get('tenantId'));
+    return ok(c, {
+      ...e,
+      clase: (prog as any)?.wallet_google_class_id ?? null,
+      sincronizado: (prog as any)?.wallet_google_synced_at ?? null,
+    });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+/**
+ * POST /wallet/clase — crea (o actualiza) la plantilla del programa en Google.
+ *
+ * Se hace a mano y no al guardar el programa a propósito: mientras la cuenta
+ * de emisor esté en revisión, cada llamada puede fallar por motivos que no
+ * tienen nada que ver con lo que el negocio acaba de cambiar, y un botón que
+ * falla cuando uno cambia un color enseña a desconfiar de la pantalla.
+ */
+puntos.post('/wallet/clase', async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    const { estadoWallet, asegurarClase } = await import('../services/walletGoogle.js');
+    const e = estadoWallet();
+    if (!e.configurado) {
+      return fail(c, `Google Wallet no está configurado en el servidor. Falta: ${e.falta.join(', ')}.`, 409);
+    }
+    const prog = await programaDe(tenantId);
+    if (!prog) return fail(c, 'No hay un programa activo.', 409);
+    const { data: t } = await db.from('tenants').select('name').eq('id', tenantId).maybeSingle();
+
+    const claseId = await asegurarClase(prog as any, String((t as any)?.name ?? ''));
+    await db.from('loyalty_programs').update({
+      wallet_google_class_id: claseId,
+      wallet_google_synced_at: new Date().toISOString(),
+    }).eq('id', (prog as any).id).then(() => {}, () => {});
+
+    return ok(c, { clase: claseId });
+  } catch (err: any) { return fail(c, err.message, 502); }
+});
+
+// ══════════════════════════════════════════════════════════════════════════
 // SELLOS PEDIDOS DESDE EL TAG — los aprueba la caja.
 // ══════════════════════════════════════════════════════════════════════════
 
@@ -891,6 +944,68 @@ puntosPublico.post('/sellar/:token', async (c) => {
       estado: estadoDeTarjeta(prog as Programa, card as any),
       mensaje: 'Listo: mostrale esta pantalla al cajero para que te lo apruebe.',
     }, 201);
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+/**
+ * GET /tarjeta/:codigo/google — el enlace «Guardar en Google Wallet».
+ *
+ * Lo pide la página de la tarjeta, que es pública: el cliente está mirando su
+ * tarjeta en el teléfono y el botón tiene que estar ahí, no en una pantalla
+ * del negocio a la que nunca va a entrar.
+ *
+ * Si no está configurado devuelve `disponible: false` en vez de un error: para
+ * el cliente no es un fallo, es que esa función no existe todavía, y la página
+ * simplemente no muestra el botón.
+ */
+puntosPublico.get('/:codigo/google', async (c) => {
+  try {
+    const { estadoWallet, asegurarObjeto, enlaceGuardar, objetoTarjeta } =
+      await import('../services/walletGoogle.js');
+    if (!estadoWallet().configurado) return ok(c, { disponible: false });
+
+    const codigo = normalizarCodigo(c.req.param('codigo'));
+    if (!codigoPosible(codigo)) return fail(c, 'Ese código de tarjeta no existe.', 404);
+    const { data: card } = await db.from('loyalty_cards')
+      .select('*').eq('code', codigo).eq('is_active', true).maybeSingle();
+    if (!card) return fail(c, 'Ese código de tarjeta no existe.', 404);
+    const { data: prog } = await db.from('loyalty_programs')
+      .select('*').eq('id', (card as any).program_id).maybeSingle();
+    if (!prog) return fail(c, 'Esta tarjeta ya no tiene programa.', 404);
+
+    /* La dirección pública de la app: la primera de `FRONTEND_URL`, que es la
+       variable que ya existe y que usa CORS. Inventar otra sería una más que
+       alguien tiene que acordarse de poner. */
+    const base = String(process.env.FRONTEND_URL ?? '').split(',')[0].trim().replace(/\/+$/, '');
+    const enlaceTarjeta = `${base}/tarjeta/${(card as any).code}`;
+
+    /**
+     * El objeto se crea en Google ANTES de dar el enlace.
+     *
+     * El enlace también lo crearía solo al abrirse, pero entonces el saldo que
+     * entra a la billetera es el que iba en el JWT, no el de ahora. Creándolo
+     * acá, la tarjeta nace con el saldo de verdad y las actualizaciones
+     * posteriores tienen a qué pegarse.
+     *
+     * Si Google falla, se devuelve el enlace igual: una billetera caída no
+     * puede dejar a un cliente sin poder guardar su tarjeta, y el objeto se
+     * crea solo cuando la abre.
+     */
+    let aviso: string | null = null;
+    try {
+      const id = await asegurarObjeto(card as any, prog as any, enlaceTarjeta);
+      await db.from('loyalty_cards').update({ wallet_google_id: id })
+        .eq('id', (card as any).id).then(() => {}, () => {});
+    } catch (e: any) {
+      aviso = e?.message ?? 'Google no respondió';
+      console.warn('[wallet] no se pudo crear el objeto:', aviso);
+    }
+
+    return ok(c, {
+      disponible: true,
+      enlace: enlaceGuardar(objetoTarjeta(card as any, prog as any, enlaceTarjeta)),
+      aviso,
+    });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
