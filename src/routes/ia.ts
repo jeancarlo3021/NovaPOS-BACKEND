@@ -5,6 +5,9 @@ import { respuesta, modoIA, pedirAlModelo, proveedorIA, modeloIA, probarModelo, 
 import { estadoCreditos, tomarCredito, devolverCredito } from '../services/creditosIA.js';
 import { sugerirCabys } from './cabys.js';
 import { planFeatureLabels } from '../services/emailService.js';
+import { armarCierre, diferenciaGuardada } from '../services/cierreArmado.js';
+import { revisarCierre, type Pista } from '../services/cierreDiagnostico.js';
+import { endOfDay } from '../utils/dateRange.js';
 
 /**
  * Las funciones de IA del sistema, hoy en MODO DEMOSTRACIÓN (ver services/ia.ts).
@@ -348,6 +351,10 @@ ia.post('/preguntar', async (c) => {
     const esClientes = /client|quien me compra|quien compra|mejor comprador/.test(p);
     const esGastos = /gast|egres|compr[eé]|cuanto sali|salida de plata/.test(p);
     const esCabys = /\bcabys\b|\bcaby\b|codigo de hacienda|código de hacienda/.test(p);
+    /* El cierre de caja: «no cuadra», «me falta plata», «de dónde salió el
+       sobrante». Va ANTES que ventas porque «cuánto entró en caja» y «por qué
+       no cuadra la caja» no se contestan ni parecido. */
+    const esCierre = /faltante|sobrante|no cuadr|descuadr|arqueo|\bcierre\b|cerr[eé] la caja|falta plata|falt[oó] plata|sobr[oó] plata|diferencia de (la )?caja|falta en (la )?caja/.test(p);
 
     /**
      * CAByS — se contesta con los datos, no con un modelo.
@@ -389,6 +396,132 @@ ia.post('/preguntar', async (c) => {
         fuente: `Catálogo del negocio: ${hay} producto(s).`,
         no_entendida: false,
         sugerencias: ['¿Qué se está acabando?', '¿Cuánto vendí este mes?'],
+      }));
+    }
+
+    /**
+     * «¿POR QUÉ NO CUADRÓ EL CIERRE?» — y DÓNDE está el error.
+     *
+     * El tiquete del cierre dice «Faltante ₡33.100» y ahí se termina. Para
+     * quien tiene que cuadrar la caja eso no es una respuesta: es el enunciado
+     * del problema, y lo que suele pasar es que nadie lo investiga —se anota el
+     * faltante y se sigue, todos los días—.
+     *
+     * Acá se revisa el MISMO arqueo que se imprimió (`services/cierreArmado`,
+     * compartido con la reimpresión) y se devuelven las pistas con su
+     * evidencia: el número de la factura, la hora, el monto del movimiento. Sin
+     * evidencia una pista es una sospecha, y una sospecha sobre la plata de una
+     * caja señala a una persona.
+     */
+    if (esCierre) {
+      const COLS = 'id, closing_date, opening_date, opening_amount, closing_amount, notes';
+      const q: any = await db.from('cash_sessions').select(COLS)
+        .eq('tenant_id', tenantId).eq('status', 'closed')
+        .gte('closing_date', `${desde}T00:00:00`).lte('closing_date', endOfDay(hasta)!)
+        .order('closing_date', { ascending: false }).limit(60);
+      let cajas = (q.data ?? []) as any[];
+      /* Si en el período que nombró la pregunta no hay ninguna caja cerrada, se
+         busca la última que haya. Preguntar «¿por qué no cuadró el cierre?» el
+         día 1 del mes no puede contestarse con «no hay cierres este mes»
+         cuando el cierre que se está mirando es de anteayer. */
+      let fueraDelPeriodo = false;
+      if (cajas.length === 0) {
+        const r: any = await db.from('cash_sessions').select(COLS)
+          .eq('tenant_id', tenantId).eq('status', 'closed')
+          .order('closing_date', { ascending: false }).limit(1);
+        cajas = (r.data ?? []) as any[];
+        fueraDelPeriodo = cajas.length > 0;
+      }
+      if (cajas.length === 0) {
+        return ok(c, respuesta({
+          respuesta: 'Todavía no hay ninguna caja cerrada, así que no hay arqueo que revisar.',
+          detalle: 'El faltante o el sobrante aparecen al cerrar la caja: POS → Caja → Cerrar caja.',
+          fuente: null, no_entendida: false,
+          sugerencias: ['¿Cuánto vendí este mes?', '¿Cuánto me deben?'],
+        }));
+      }
+
+      /* La diferencia guardada en la nota del cierre: así se sabe cuál caja
+         revisar sin armar el arqueo de las treinta. */
+      const conDif = cajas.map(s2 => ({ ...s2, dif: diferenciaGuardada(s2.notes) }));
+      const descuadradas = conDif.filter(s2 => s2.dif != null && Math.abs(s2.dif) > 0.5);
+      const sinDato = conDif.filter(s2 => s2.dif == null);
+      const elegida = descuadradas[0] ?? sinDato[0] ?? null;
+
+      const fecha = (d: unknown) => new Date(String(d)).toLocaleDateString('es-CR', {
+        timeZone: 'America/Costa_Rica', weekday: 'long', day: 'numeric', month: 'long',
+      });
+
+      if (!elegida) {
+        return ok(c, respuesta({
+          respuesta: `Las ${conDif.length} caja(s) cerradas ${etiqueta} cuadraron: ninguna quedó con faltante ni con sobrante.`,
+          detalle: 'Si el tiquete que tenés en la mano dice otra cosa, decime la fecha de ese cierre y lo reviso.',
+          fuente: `${conDif.length} caja(s) cerradas ${etiqueta}.`,
+          no_entendida: false,
+          sugerencias: ['¿Cuánto vendí este mes?', '¿Qué producto me deja más plata?'],
+        }));
+      }
+
+      const armado = await armarCierre(tenantId, String(elegida.id));
+      if (armado.error || !armado.detalle) {
+        return ok(c, respuesta({
+          respuesta: `No pude abrir el arqueo de la caja del ${fecha(elegida.closing_date)}: ${armado.error ?? 'no tiene detalle guardado'}.`,
+          detalle: null, fuente: null, no_entendida: false, sugerencias: [],
+        }));
+      }
+      const rev = revisarCierre(armado.detalle);
+      const d = armado.detalle as any;
+      const cajero = String(d.cashier_name ?? '').trim();
+      const abs = Math.abs(rev.diferencia);
+
+      if (rev.signo === 'cuadra') {
+        return ok(c, respuesta({
+          respuesta: `El cierre del ${fecha(elegida.closing_date)}${cajero ? ` (${cajero})` : ''} cuadró exacto: lo contado es igual a lo esperado.`,
+          detalle: null,
+          fuente: `Arqueo de la caja cerrada el ${fecha(elegida.closing_date)}.`,
+          no_entendida: false, sugerencias: [],
+        }));
+      }
+
+      /* El desvío POR MÉTODO es lo primero que hay que ver: el cierre compara
+         el total contado contra el total esperado, así que una venta cobrada en
+         efectivo y anotada como tarjeta se cancela sola y la diferencia global
+         no la ve. */
+      const lineasMetodo = rev.porMetodoDisponible
+        ? rev.porMetodo
+            .filter(m => m.esperado !== 0 || m.contado !== 0)
+            .map(m => {
+              const sig = Math.abs(m.desvio) <= 0.5 ? 'cuadra'
+                : `${m.desvio > 0 ? 'sobra' : 'falta'} ${money(Math.abs(m.desvio))}`;
+              return `• ${m.metodo}: esperado ${money(m.esperado)}, contado ${money(m.contado)} → ${sig}`;
+            })
+        : [];
+
+      const comoPista = (pz: Pista) => `• ${pz.titulo}\n  ${pz.porque}\n  Qué revisar: ${pz.revisar}`;
+      const detalle = [
+        lineasMetodo.length > 0 ? `Método por método:\n${lineasMetodo.join('\n')}` : '',
+        /* Tres pistas, no todas. Una lista de diez convierte «dónde está el
+           error» en otra cosa que nadie lee. */
+        rev.pistas.length > 0 ? `Por dónde buscar:\n${rev.pistas.slice(0, 3).map(comoPista).join('\n')}` : '',
+        descuadradas.length > 1
+          ? `También quedaron descuadradas ${descuadradas.length - 1} caja(s) más ${etiqueta}: `
+            + descuadradas.slice(1, 4).map(s2 => `${fecha(s2.closing_date)} (${s2.dif! < 0 ? 'faltante' : 'sobrante'} ${money(Math.abs(s2.dif!))})`).join(', ')
+            + '. Preguntame por la fecha que querés revisar.'
+          : '',
+      ].filter(Boolean).join('\n\n');
+
+      return ok(c, respuesta({
+        respuesta: `El cierre del ${fecha(elegida.closing_date)}${cajero ? ` (${cajero})` : ''} quedó con un `
+          + `${rev.signo === 'falta' ? 'FALTANTE' : 'SOBRANTE'} de ${money(abs)}`
+          + `: se esperaban ${money(Number(d.expected_amount ?? 0))} y se contaron ${money(Number(d.closing_amount ?? 0))}.`
+          + (fueraDelPeriodo ? ' (Es el último cierre que hay; no hubo ninguno en el período que preguntaste.)' : ''),
+        detalle: detalle || null,
+        fuente: `Arqueo de la caja cerrada el ${fecha(elegida.closing_date)} · `
+          + `${Number(d.invoices_count ?? 0)} venta(s), ${Number(d.voids_count ?? 0)} anulación(es), `
+          + `${(d.cash_movements ?? []).length} movimiento(s) de efectivo`
+          + (armado.reconstruido ? ' · rearmado desde las ventas del turno' : ''),
+        no_entendida: false,
+        sugerencias: ['¿Cuánto vendí este mes?', '¿Cuánto me deben?'],
       }));
     }
 
@@ -615,6 +748,7 @@ ia.post('/preguntar', async (c) => {
       { pregunta: '¿Cuánto debo a proveedores?',      claves: 'pagar proveedor debo cuenta pagar' },
       { pregunta: '¿Cuánto gasté este mes?',          claves: 'gasto egreso salida compra pago servicio alquiler' },
       { pregunta: '¿Qué se está acabando?',           claves: 'stock existencia acabar agotar reponer minimo inventario falta' },
+      { pregunta: '¿Por qué no cuadró el cierre?',    claves: 'cierre cuadrar cuadro faltante sobrante arqueo caja diferencia descuadre gaveta turno' },
     ];
     const tokensPregunta = new Set(norm(texto).split(/[^a-z0-9ñ]+/).filter(w => w.length > 2));
     let mejorTema: { pregunta: string; n: number } | null = null;
