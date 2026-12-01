@@ -37,6 +37,10 @@ const SA_EMAIL = process.env.GOOGLE_WALLET_SA_EMAIL ?? '';
 /* La llave privada del JSON de la cuenta de servicio. En un `.env` los saltos
    de línea viajan como «\n» literales, así que se devuelven a su forma. */
 const SA_KEY = (process.env.GOOGLE_WALLET_SA_KEY ?? '').replace(/\\n/g, '\n');
+/* Se pone en true el día que llega el correo de «acceso de publicación
+   concedido». Hasta entonces, las clases quedan en revisión y funcionan solo
+   para las cuentas de prueba, que es exactamente lo que hace falta. */
+const PUBLICADO = String(process.env.GOOGLE_WALLET_PUBLICADO ?? '').toLowerCase() === 'true';
 
 const API = 'https://walletobjects.googleapis.com/walletobjects/v1';
 const SCOPE = 'https://www.googleapis.com/auth/wallet_object.issuer';
@@ -160,12 +164,19 @@ export function clasePrograma(p: ProgramaWallet, negocio: string): Record<string
     issuerName: negocio || 'Negocio',
     programName: p.name || 'Tarjeta de cliente',
     /**
-     * `reviewStatus` en UNDER_REVIEW es lo correcto mientras la cuenta de
-     * emisor no esté aprobada: deja usar la tarjeta en modo de prueba. Cuando
-     * Google aprueba la cuenta, se cambia a APPROVED y la misma clase sirve
-     * en producción sin tocar nada más.
+     * `reviewStatus`, que cambia UNA vez en la vida de la cuenta.
+     *
+     * Mientras Google revisa el acceso de publicación, las clases van en
+     * `UNDER_REVIEW`: funcionan para las cuentas que estén dadas de alta como
+     * de prueba en la consola, así que todo se puede armar y probar sin
+     * esperar. Cuando llega el correo de aprobación se pone
+     * `GOOGLE_WALLET_PUBLICADO=true`, se vuelve a enviar la plantilla y la
+     * misma clase pasa a servir para todo el mundo.
+     *
+     * Es una variable y no una fecha ni una consulta a Google porque el dato
+     * llega por correo: lo sabe una persona, no el sistema.
      */
-    reviewStatus: 'UNDER_REVIEW',
+    reviewStatus: PUBLICADO ? 'APPROVED' : 'UNDER_REVIEW',
     hexBackgroundColor: p.design?.color || '#0c8f63',
   };
 

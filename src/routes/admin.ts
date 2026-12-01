@@ -7104,6 +7104,73 @@ admin.delete('/vendor-payments/:id', async (c) => {
 let cacheInfra: { en: number; datos: any } | null = null;
 const INFRA_TTL = 10 * 60_000;
 
+/**
+ * GET /puntos — LAS DIRECCIONES DE TODOS LOS PROGRAMAS, para armar las piezas.
+ *
+ * Quien vende el módulo tiene que fabricar cosas físicas para cada negocio: el
+ * afiche del mostrador y la calcomanía NFC. Las dos direcciones viven cada una
+ * en la pantalla de SU negocio, así que armar las piezas de diez clientes
+ * obligaba a entrar a diez cuentas. Acá están todas juntas.
+ *
+ * El token del tag es un secreto a medias: va impreso dentro de una
+ * calcomanía que cualquiera puede leer con el teléfono. Lo único que protege
+ * es que no se pueda adivinar el de OTRO negocio — y el sello que pide igual
+ * lo aprueba el cajero. Por eso se puede mostrar acá sin problema.
+ */
+admin.get('/puntos', async (c) => {
+  try {
+    const { data: progs, error } = await db.from('loyalty_programs')
+      .select('*').eq('is_active', true).order('created_at', { ascending: false }).limit(500);
+    if (error) {
+      if (/loyalty_programs/.test(error.message ?? '')) {
+        return ok(c, { items: [], aviso: 'Falta correr la migración 158 (puntos y sellos).' });
+      }
+      throw new Error(error.message);
+    }
+    const filas = (progs ?? []) as any[];
+    if (filas.length === 0) return ok(c, { items: [] });
+
+    /* Los nombres y las tarjetas, en dos consultas y no en una por programa. */
+    const ids = filas.map(p => p.tenant_id);
+    const { data: tens } = await db.from('tenants').select('id, name, is_demo').in('id', ids);
+    const nombre = new Map((tens ?? []).map((t: any) => [t.id, t]));
+
+    const { data: cards } = await db.from('loyalty_cards')
+      .select('program_id, last_activity').in('program_id', filas.map(p => p.id)).limit(20000);
+    const hace30 = Date.now() - 30 * 86_400_000;
+    const conteo = new Map<string, { total: number; activas: number }>();
+    for (const t of ((cards ?? []) as any[])) {
+      const c0 = conteo.get(t.program_id) ?? { total: 0, activas: 0 };
+      c0.total++;
+      if (t.last_activity && new Date(t.last_activity).getTime() > hace30) c0.activas++;
+      conteo.set(t.program_id, c0);
+    }
+
+    return ok(c, {
+      items: filas.map(p => {
+        const t = nombre.get(p.tenant_id) as any;
+        const c0 = conteo.get(p.id) ?? { total: 0, activas: 0 };
+        return {
+          tenant_id: p.tenant_id,
+          negocio: t?.name ?? p.tenant_id,
+          es_demo: !!t?.is_demo,
+          programa: p.name,
+          modo: p.mode,
+          meta: p.mode === 'sellos' ? p.stamps_goal : p.points_goal,
+          premio: p.reward_text,
+          color: (p.design ?? {})?.color ?? null,
+          /* Las dos direcciones, que es a lo que se viene. */
+          slug_alta: p.public_slug ?? null,
+          token_tag: p.stamp_token ?? null,
+          wallet_clase: p.wallet_google_class_id ?? null,
+          tarjetas: c0.total,
+          activas: c0.activas,
+        };
+      }),
+    });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
 admin.get('/infra-usage', async (c) => {
   try {
     const refrescar = c.req.query('refresh') === '1';
