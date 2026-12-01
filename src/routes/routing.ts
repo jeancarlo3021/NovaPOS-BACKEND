@@ -1506,20 +1506,16 @@ routing.post('/:id/close', async (c) => {
     const abonos = abonosRuta
       ? { ...abonosRuta.by_method, total: abonosRuta.total }
       : { cash: 0, card: 0, sinpe: 0, total: 0 };
-    const gastosList: Array<{ description: string; amount: number; payment_method?: string }> = [];
-    let gastosTotal = 0;
-    if (driverId) {
-      // Gastos del repartidor en la misma ventana (desde el cierre anterior).
-      const { data: exps } = await db.from('expenses')
-        .select('amount, description, payment_method')
-        .eq('tenant_id', tenantId).eq('user_id', driverId)
-        .gte('created_at', windowStart).lte('created_at', windowEnd);
-      for (const g of (exps ?? []) as any[]) {
-        const amt = Number(g.amount ?? 0);
-        gastosTotal += amt;
-        gastosList.push({ description: g.description ?? 'Gasto', amount: amt, payment_method: g.payment_method ?? undefined });
-      }
-    }
+    /* Los gastos, con la misma función que usa la reimpresión. */
+    const gastos = await gastosDeRuta(tenantId, driverId, routeDate, windowEnd)
+      .catch((e) => {
+        /* No se callan: un cierre que dice «gastos ₡0» cuando no se pudieron
+           leer es un papel que miente, y es el que se firma. */
+        console.error(`[ruta ${id}] no se pudieron leer los gastos:`, e);
+        return null;
+      });
+    const gastosTotal = gastos?.total ?? 0;
+    const gastosList = gastos?.list ?? [];
 
     /**
      * LO QUE EL CHOFER TRAE ≠ LO QUE VENDIÓ.
@@ -1569,7 +1565,12 @@ routing.post('/:id/close', async (c) => {
       truck: nombreCamion,
       route_date: (route as any).route_date,
       /** Lo que no se pudo calcular, dicho. Null cuando todo salió bien. */
-      aviso: avisoSobrante,
+      aviso: [
+        avisoSobrante,
+        /* Y si los gastos no se pudieron leer, el papel lo dice en vez de
+           imprimir «gastos ₡0», que es una afirmación distinta. */
+        gastos === null ? 'No se pudieron leer los gastos del día: el cierre va SIN ellos.' : null,
+      ].filter(Boolean).join(' · ') || null,
     };
 
     // 3) GUARDAR el resumen para poder reimprimirlo luego. La ruta ya quedó
@@ -1597,6 +1598,99 @@ routing.post('/:id/close', async (c) => {
  * hoy, y si el recálculo lo hiciera por su cuenta los dos papeles terminarían
  * diciendo cosas distintas del mismo día.
  */
+/**
+ * LA VENTANA DE TIEMPO DE UNA RUTA.
+ *
+ * Qué abonos y qué gastos son «de esta ruta». Estaba escrita dos veces —una en
+ * el cierre y otra en los abonos— como «desde la medianoche de Costa Rica hasta
+ * AHORA», y eso dejaba dos agujeros que se veían en los datos de verdad:
+ *
+ *  1. **Lo registrado DESPUÉS de cerrar no aparecía nunca.** El chofer cierra
+ *     la ruta, se acuerda del recibo de la gasolina y lo anota: la ventana ya
+ *     había terminado en el instante del cierre, y la reimpresión usa el
+ *     resumen guardado, así que ese gasto no sale en ningún papel. Pasó el
+ *     30-nov: ₡26.200 de combustible anotados 52 minutos después del cierre,
+ *     y el cierre de esa ruta dice «gastos ₡0».
+ *  2. **Dos rutas del mismo chofer el mismo día se pisaban.** La ventana era
+ *     del DÍA, así que al cerrar la segunda se volvían a contar los abonos y
+ *     los gastos de la primera.
+ *
+ * La regla ahora:
+ *  · **Desde** el cierre anterior de ese chofer, o la medianoche del día de la
+ *    ruta si no hubo —lo que sea más tarde—. Eso separa dos rutas del día.
+ *  · **Hasta** el final del día de la ruta, con seis horas de gracia para el
+ *    chofer que anota de madrugada lo del día anterior. Acotado y no «ahora»,
+ *    porque si no, reimprimir la liquidación de la semana pasada le metería
+ *    los gastos de toda la semana.
+ */
+export async function ventanaDeRuta(
+  tenantId: string, driverId: string | null | undefined, routeDate: string,
+  /** Tope extra (el instante del cierre). Se respeta si es anterior al tope del día. */
+  tope?: string,
+): Promise<{ desde: string; hasta: string }> {
+  /* 00:00 CR = 06:00 UTC. Costa Rica es UTC−6 todo el año, sin horario de
+     verano, así que la conversión es una resta fija y no hace falta una
+     biblioteca de zonas. */
+  const medianoche = `${routeDate}T06:00:00.000Z`;
+  const finDelDia = new Date(new Date(medianoche).getTime() + 30 * 60 * 60 * 1000).toISOString();
+
+  let desde = medianoche;
+  if (driverId) {
+    /* El cierre anterior de ESTE chofer dentro del día. Lo que ya se liquidó en
+       la ruta de la mañana no se vuelve a liquidar en la de la tarde. */
+    const { data: previas } = await db.from('routes')
+      .select('closed_at')
+      .eq('tenant_id', tenantId).eq('driver_id', driverId)
+      .not('closed_at', 'is', null)
+      .gte('closed_at', medianoche).lte('closed_at', finDelDia)
+      .order('closed_at', { ascending: false }).limit(1);
+    const ultimo = (previas ?? [])[0]?.closed_at;
+    if (ultimo && new Date(ultimo).getTime() > new Date(desde).getTime()) {
+      desde = new Date(ultimo).toISOString();
+    }
+  }
+
+  const topes = [finDelDia, tope].filter(Boolean) as string[];
+  const hasta = topes.reduce((min, t) =>
+    new Date(t).getTime() < new Date(min).getTime() ? t : min, finDelDia);
+
+  return { desde, hasta: new Date(hasta).toISOString() };
+}
+
+/**
+ * LOS GASTOS DE UNA RUTA.
+ *
+ * Vive acá y no dentro del cierre por lo mismo que `abonosDeRuta`: el cierre y
+ * la reimpresión tienen que decir lo mismo del mismo día, y si cada uno los
+ * busca por su cuenta terminan diciendo cosas distintas. Era justo lo que
+ * pasaba: el cierre los calculaba y la reimpresión los leía del resumen
+ * guardado, así que un gasto anotado después de cerrar no salía nunca.
+ */
+export async function gastosDeRuta(
+  tenantId: string, driverId: string | null | undefined, routeDate: string,
+  tope?: string,
+): Promise<{ total: number; list: Array<{ description: string; amount: number; payment_method?: string }> }> {
+  if (!driverId) return { total: 0, list: [] };
+  const { desde, hasta } = await ventanaDeRuta(tenantId, driverId, routeDate, tope);
+  const { data: exps, error } = await db.from('expenses')
+    .select('amount, description, payment_method, created_at')
+    .eq('tenant_id', tenantId).eq('user_id', driverId)
+    .gte('created_at', desde).lte('created_at', hasta)
+    .order('created_at', { ascending: true });
+  /* Un error de lectura NO se convierte en «no hubo gastos»: devolver cero
+     sería afirmar algo que no se sabe, y es la plata del chofer. */
+  if (error) throw new Error(`No se pudieron leer los gastos: ${error.message}`);
+  const list = (exps ?? []).map((g: any) => ({
+    description: g.description ?? 'Gasto',
+    amount: Number(g.amount ?? 0),
+    payment_method: g.payment_method ?? undefined,
+  }));
+  return {
+    total: Math.round(list.reduce((s, g) => s + g.amount, 0) * 100) / 100,
+    list,
+  };
+}
+
 export async function abonosDeRuta(
   tenantId: string, driverId: string | null | undefined, routeDate: string,
   hasta?: string,
@@ -1608,8 +1702,9 @@ export async function abonosDeRuta(
   saldadas_count: number;
 } | null> {
   if (!driverId) return null;
-  const desde = `${routeDate}T06:00:00.000Z`;          // 00:00 CR = 06:00 UTC
-  const fin = hasta ?? new Date().toISOString();
+  /* La MISMA ventana que los gastos: si cada uno la calculara por su cuenta, un
+     abono y un gasto de la misma hora podrían caer en cierres distintos. */
+  const { desde, hasta: fin } = await ventanaDeRuta(tenantId, driverId, routeDate, hasta);
 
   const abonos = { cash: 0, card: 0, sinpe: 0, total: 0 };
   const list: any[] = [];
@@ -1717,6 +1812,30 @@ routing.get('/:id/close-summary', async (c) => {
     }
     const abonosParaImprimir = abonosRecalculados ?? stored?.ar_payments;
 
+    /**
+     * LOS GASTOS SE VUELVEN A CALCULAR SIEMPRE EN LA REIMPRESIÓN.
+     *
+     * Los abonos se recalculaban solo a pedido; los gastos no se recalculaban
+     * nunca —se leían del resumen guardado—. Eso hacía que un gasto anotado
+     * después de cerrar la ruta no saliera en NINGÚN papel, ni en el cierre ni
+     * en la reimpresión. En producción: ₡26.200 de combustible anotados 52
+     * minutos después del cierre, invisibles para siempre.
+     *
+     * Ahora se recalculan con la ventana acotada al día de la ruta, así que
+     * reimprimir una liquidación vieja no le mete los gastos de esta semana.
+     * Si el recálculo falla se usa lo guardado: un papel con el detalle viejo
+     * es mejor que uno sin gastos.
+     */
+    const gastosRecalculados = await gastosDeRuta(
+      tenantId, (route as any).driver_id, String((route as any).route_date ?? ''),
+    ).catch(() => null);
+    const gastosParaImprimir = gastosRecalculados ?? stored?.expenses;
+    /* Si aparecieron gastos que el cierre original no tenía, el papel lo dice:
+       dos liquidaciones del mismo día con números distintos y sin explicación
+       es peor que no haber reimprimido. */
+    const gastosCambiaron = !!gastosRecalculados
+      && Math.abs(Number(gastosRecalculados.total ?? 0) - Number(stored?.expenses?.total ?? 0)) > 0.005;
+
     // Recomputar ventas por método desde las facturas (siempre disponibles).
     const { data: invs } = await db.from('invoices')
       .select('id, total, status, payment_method, payments').eq('tenant_id', tenantId).eq('route_id', id);
@@ -1802,10 +1921,12 @@ routing.get('/:id/close-summary', async (c) => {
       credito: stored?.credito ?? Math.round((Number((stored?.by_method ?? byMethod).credit) || 0) * 100) / 100,
       // Abonos de CxC y gastos del día (del resumen guardado al cerrar).
       ar_payments: abonosParaImprimir,
-      expenses: stored?.expenses,
+      expenses: gastosParaImprimir,
       /* El papel dice si fue recalculado: dos liquidaciones del mismo día con
          números distintos y sin explicación es peor que no reimprimir. */
-      recalculado: !!abonosRecalculados,
+      /* También cuando lo que cambió fueron los GASTOS: el encargado tiene
+         que saber que este papel no dice lo mismo que el que ya firmó. */
+      recalculado: !!abonosRecalculados || gastosCambiaron,
     });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
