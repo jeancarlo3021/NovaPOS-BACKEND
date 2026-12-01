@@ -741,6 +741,75 @@ users.patch('/:id/pin', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+/**
+ * AUTORIZAR CON PIN: anulaciones y descuentos por encima del tope.
+ *
+ * Antes esto se hacía contra un PIN único guardado en `settings.general`
+ * (`void_pin`): uno solo para todo el negocio, que por ser uno solo lo acababa
+ * sabiendo todo el mundo, y que no deja rastro de QUIÉN autorizó. Ahora se
+ * valida contra el PIN de un USUARIO —el del dueño, normalmente— y se devuelve
+ * quién fue, para que la anulación o el descuento queden con nombre.
+ *
+ * Quién puede autorizar se decide ACÁ y no en la pantalla: una comprobación de
+ * rol hecha en el navegador la salta cualquiera con las herramientas de
+ * desarrollo, y esto abre la puerta a anular ventas.
+ */
+const PUEDE_AUTORIZAR = ['owner', 'admin', 'gerente'] as const;
+
+users.post('/pin-authorize', async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    if (!tenantId) return fail(c, 'Sin tenant', 400);
+    const { pin } = await c.req.json().catch(() => ({}));
+    if (!pin || typeof pin !== 'string' || pin.length < 3) {
+      return fail(c, 'PIN inválido', 400);
+    }
+    const { data, error } = await db.from('users')
+      .select('id, full_name, email, role')
+      .eq('tenant_id', tenantId)
+      .eq('pos_pin', pin)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    /* El mismo mensaje para «no existe» y para «existe pero no autoriza»: decir
+       cuál de las dos es le confirma a quien prueba PINes que acertó uno. */
+    if (!data || !(PUEDE_AUTORIZAR as readonly string[]).includes(String(data.role))) {
+      return fail(c, 'PIN no autorizado', 401);
+    }
+    return ok(c, {
+      id: data.id,
+      nombre: data.full_name || data.email || 'Autorizado',
+      role: data.role,
+    });
+  } catch (err: any) {
+    return fail(c, err.message, 500);
+  }
+});
+
+/**
+ * ¿HAY ALGUIEN QUE PUEDA AUTORIZAR?
+ *
+ * Lo necesita la caja para saber si pedir el PIN o no. Un negocio donde nadie
+ * puso PIN nunca pidió esta traba: inventársela ahí es dejar al cajero sin
+ * poder anular un error, con el cliente al frente y sin nadie a quien llamar.
+ * No devuelve ningún PIN ni ningún nombre, solo si existe.
+ */
+users.get('/pin-authorizers', async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    if (!tenantId) return fail(c, 'Sin tenant', 400);
+    const { data, error } = await db.from('users')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .in('role', PUEDE_AUTORIZAR as unknown as string[])
+      .not('pos_pin', 'is', null)
+      .limit(1);
+    if (error) throw new Error(error.message);
+    return ok(c, { hay: (data ?? []).length > 0 });
+  } catch (err: any) {
+    return fail(c, err.message, 500);
+  }
+});
+
 // ── Role Permissions ────────────────────────────────────────────────────────
 
 /*
