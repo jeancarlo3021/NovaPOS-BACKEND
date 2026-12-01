@@ -55,6 +55,7 @@ import reparto from './routes/reparto.js';
 import labelTemplates from './routes/labelTemplates.js';
 import documentTemplates from './routes/documentTemplates.js';
 import { portalCliente, portalPublico } from './routes/portalCliente.js';
+import { puntos, puntosPublico } from './routes/puntos.js';
 import { taller3d } from './routes/taller3d.js';
 import { envios } from './routes/envios.js';
 import { landingPublic, landingAdmin } from './routes/landing.js';
@@ -179,6 +180,9 @@ app.route('/mesa', mesaPublic);
  * petición (ver routes/portalCliente.ts).
  */
 app.route('/cliente', portalPublico);
+/* La tarjeta de puntos del cliente: pública, sin token y sin app. Es lo único
+   que hace que alguien la use. */
+app.route('/tarjeta', puntosPublico);
 
 /**
  * La PÁGINA PÚBLICA de presentación, también sin sesión.
@@ -228,6 +232,7 @@ api.route('/hr',                hr);
 api.route('/email',             email);
 api.route('/customer-prices',   customerPrices);
 api.route('/portal-cliente',    portalCliente);
+api.route('/puntos',            puntos);
 api.route('/taller-3d',         taller3d);
 api.route('/envios',            envios);
 api.route('/routes',            routing);

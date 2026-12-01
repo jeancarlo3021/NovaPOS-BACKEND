@@ -5,6 +5,7 @@ import { ok, fail } from '../utils/response.js';
 import { descontarVenta, devolverVenta } from '../services/ventaStock.js';
 import { endOfDay } from '../utils/dateRange.js';
 import { createReceivable } from './accountsReceivable.js';
+import { acumularPorVenta } from './puntos.js';
 import { snapshotItemCosts } from '../services/recipeConsumption.js';
 
 const invoices = new Hono<{ Variables: { userId: string; tenantId: string; role: string } }>();
@@ -477,6 +478,20 @@ invoices.post('/', async (c) => {
     try { await snapshotItemCosts(tenantId, inv.id, items as any[], costByProduct); }
     catch (e: any) { console.warn('[recipes] no se pudo congelar el costo:', e?.message); }
 
+    /**
+     * PUNTOS Y SELLOS de la venta.
+     *
+     * No tumba el cobro pase lo que pase: el cliente ya pagó. Y una venta suma
+     * UNA sola vez, garantizado por un índice único en la base — si el cobro
+     * se reintenta o la venta pasa por dos caminos, el sello no se duplica.
+     */
+    let puntosGanados: { sumado: number; saldo: number } | null = null;
+    try {
+      puntosGanados = await acumularPorVenta(tenantId, {
+        id: inv.id, total: Number(inv.total ?? 0), customer_id: inv.customer_id ?? null,
+      });
+    } catch (e: any) { console.warn('[puntos]', e?.message); }
+
     // Venta a CRÉDITO → generar la cuenta por cobrar (vence en 30 días).
     let cxcWarning: string | null = null;
     if (inv.payment_method === 'credit') {
@@ -501,8 +516,16 @@ invoices.post('/', async (c) => {
       }
     }
 
-    return ok(c, (sessionWarning || cxcWarning)
-      ? { ...(inv as any), ...(sessionWarning ? { session_warning: sessionWarning } : {}), ...(cxcWarning ? { cxc_warning: cxcWarning } : {}) }
+    /* Los puntos van en la respuesta para que la caja pueda decirlo al cobrar:
+       «+1 sello, le faltan 3». Dicho después, cuando el cliente ya se fue, no
+       sirve de nada. */
+    return ok(c, (sessionWarning || cxcWarning || puntosGanados)
+      ? {
+          ...(inv as any),
+          ...(sessionWarning ? { session_warning: sessionWarning } : {}),
+          ...(cxcWarning ? { cxc_warning: cxcWarning } : {}),
+          ...(puntosGanados ? { puntos: puntosGanados } : {}),
+        }
       : inv, 201);
   } catch (err: any) { return fail(c, err.message, 500); }
 });
