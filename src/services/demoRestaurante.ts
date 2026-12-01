@@ -74,6 +74,26 @@ const SUBRECETAS = [
   },
 ];
 
+/**
+ * EL CÓDIGO DE UNIDAD, que es otra cosa que el nombre de la unidad.
+ *
+ * `recipes.yield_unit_code` apunta a `measure_units(code)`, y ahí solo hay
+ * códigos: g, kg, ml, l, und… «porción» no es uno. La subreceta base rendía
+ * «12 porciones» y el insert moría con una violación de llave foránea, así que
+ * la demo quedaba SIN la preparación base —y los dos casados, que la llevan,
+ * nacían con el ingrediente en nulo: la receta se veía cargada y costaba menos
+ * de lo que cuesta—. El nombre legible se sigue guardando en `yield_unit`.
+ */
+function codigoDeUnidad(unidad: string): string {
+  const u = String(unidad ?? '').trim().toLowerCase();
+  const tabla: Record<string, string> = {
+    'porción': 'und', 'porcion': 'und', 'porciones': 'und',
+    'unidad': 'und', 'und': 'und', 'litro': 'l', 'l': 'l', 'ml': 'ml',
+    'g': 'g', 'kg': 'kg', 'gramo': 'g', 'kilo': 'kg',
+  };
+  return tabla[u] ?? 'und';
+}
+
 /** Las recetas de los platos que llevan preparación base. */
 const RECETAS_PLATO = [
   {
@@ -339,7 +359,7 @@ export async function sembrarRestaurante(tenantId: string): Promise<ResultadoSie
     if (recId.has(s.nombre.toLowerCase())) continue;
     const { data, error } = await db.from('recipes').insert({
       tenant_id: tenantId, name: s.nombre, is_subrecipe: true,
-      yield_qty: s.rinde, yield_unit: s.unidad, yield_unit_code: s.unidad,
+      yield_qty: s.rinde, yield_unit: s.unidad, yield_unit_code: codigoDeUnidad(s.unidad),
       station: 'Cocina', is_active: true,
     }).select('id').single();
     if (error) { avisos.push(`subreceta ${s.nombre}: ${error.message}`); continue; }
