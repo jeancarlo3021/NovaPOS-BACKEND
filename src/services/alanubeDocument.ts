@@ -8,6 +8,9 @@
 // devuelve el nombre exacto). Ajustar SOLO en este archivo.
 
 import { haciendaUnit, type FELine } from './feDocument.js';
+import {
+  aplicarExoneracion, EXEMPTION_SHAPES, type ExoneracionAplicable,
+} from './feExoneracion.js';
 
 export interface AlanubeEmisor {
   identification_type?: string;
@@ -26,15 +29,62 @@ export interface AlanubeReceptor {
   canton_code?: string;
   district_code?: string;
   address?: string;
+  /**
+   * Identificación de un receptor del EXTRANJERO.
+   *
+   * El catálogo de tipos de identificación de Hacienda llega hasta el 04
+   * (NITE): un pasaporte o un tax id de otro país no entra ahí. Para eso el
+   * comprobante tiene un campo aparte, de texto libre, y es el que hay que usar
+   * en una factura de exportación.
+   */
+  foreign_identification?: string | null;
+  /** Exoneración YA validada (ver `feExoneracion.revisarExoneracion`). */
+  exoneracion?: ExoneracionAplicable | null;
 }
 
 export interface AlanubeInvoiceMeta {
   payment_method?: string;   // cash|card|sinpe|credit|...
+  /**
+   * PAGO DIVIDIDO: mitad efectivo, mitad tarjeta.
+   *
+   * Hacienda admite hasta CUATRO medios de pago en un comprobante, y el
+   * comprobante llevaba uno solo —el «principal»—, así que una venta cobrada
+   * mitad y mitad se declaraba entera por el primero. Eso dice que entró a la
+   * caja plata que entró por la tarjeta, y no cuadra cuando Hacienda cruza con
+   * el banco. Si viene vacío se usa `payment_method`, como siempre.
+   */
+  payments?: Array<{ method?: string; amount?: number }> | null;
   /** Venta por plataforma de delivery: el dinero lo recauda un tercero. */
   is_delivery?: boolean;
   issued_at?: string;
   /** Nota que el cajero le puso a la factura (va como `Otros/OtroTexto`). */
   notes?: string;
+  /** Moneda del comprobante. `CRC` (o vacío) no cambia nada del documento. */
+  currency?: string | null;
+  /** Tipo de cambio a colones. OBLIGATORIO si la moneda no es CRC. */
+  exchange_rate?: number | null;
+  /** Días de plazo de la venta a crédito. Sin esto se asumían 30 siempre. */
+  credit_days?: number | null;
+  /** Condición de venta de Hacienda, cuando no es contado ni crédito. */
+  sale_condition?: string | null;
+  /**
+   * OTROS CARGOS: lo que se cobra y no es una venta.
+   *
+   * El caso de todos los días en Costa Rica es el **servicio 10%** del
+   * restaurante, que tiene su propio código (05) en el catálogo de Hacienda.
+   * Iba como una línea de producto más —con un CAByS que no le corresponde— o
+   * no iba.
+   */
+  other_charges?: Array<{
+    /** Tipo del catálogo de Hacienda (05 = impuesto de servicio 10%). */
+    type?: string;
+    detail?: string | null;
+    amount?: number;
+    percent?: number | null;
+    /** Cédula y nombre del tercero, cuando el cargo es de un tercero. */
+    third_party_id?: string | null;
+    third_party_name?: string | null;
+  }> | null;
 }
 
 // Hacienda MedioPago: 01 efectivo, 02 tarjeta, 03 cheque, 04 transf, 06 SINPE.
@@ -174,6 +224,14 @@ export function buildAlanubeDocument(
      * rechazo, y un rechazo ahí deja al negocio sin poder anular una factura.
      */
     noteShape?: number;
+    /**
+     * Forma del bloque de EXONERACIÓN (`EXEMPTION_SHAPES`), por la misma razón
+     * que el descuento y la nota: Hacienda lo llama `Exoneracion` pero el
+     * nombre camelCase de Alanube no está publicado. A diferencia de la nota,
+     * acá no hay forma «sin exoneración»: una nota se puede sacrificar, un
+     * impuesto rebajado sin su respaldo no.
+     */
+    exemptionShape?: number;
     // Para nota de crédito (03): referencia al documento que anula.
     reference?: {
       documentType: string;     // tipo del doc original (01/04)
@@ -184,7 +242,13 @@ export function buildAlanubeDocument(
     };
   },
 ) {
-  const condicionVenta = inv.payment_method === 'credit' ? '02' : '01';
+  /**
+   * Condición de venta. `sale_condition` manda cuando viene: un APARTADO es la
+   * condición 04 de Hacienda, no un contado, y declararlo como contado dice que
+   * la plata entró completa el día que se separó la mercadería.
+   */
+  const condicionVenta = String(inv.sale_condition ?? '').trim()
+    || (inv.payment_method === 'credit' ? '02' : '01');
   /**
    * Medio de pago ante Hacienda.
    *
@@ -198,11 +262,39 @@ export function buildAlanubeDocument(
     ? '05'
     : (MEDIO_PAGO[inv.payment_method ?? 'cash'] ?? '01');
 
+  /**
+   * LOS MEDIOS DE PAGO DEL COMPROBANTE, hasta cuatro.
+   *
+   * Se mandan los códigos DISTINTOS de los pagos recibidos, en el orden en que
+   * se cobraron. No se manda el monto de cada uno: el esquema de Alanube
+   * rechaza las propiedades que no conoce («Additional properties not
+   * allowed»), y el nombre del campo de monto no está confirmado — mandarlo a
+   * ciegas dejaría al negocio sin poder facturar. Declarar los dos medios ya
+   * corrige lo que estaba mal: que una venta mitad efectivo y mitad tarjeta
+   * saliera entera por uno.
+   *
+   * En delivery manda el 05 y nada más: la plata la recauda la plataforma, sin
+   * importar con qué le pagó el cliente a ella.
+   */
+  const mediosPago: string[] = (() => {
+    if (inv.is_delivery) return ['05'];
+    const codigos = (inv.payments ?? [])
+      .filter(p => Number(p?.amount ?? 0) > 0 || p?.method)
+      .map(p => MEDIO_PAGO[String(p?.method ?? '')] ?? null)
+      .filter((x): x is string => !!x);
+    const unicos = [...new Set(codigos)].slice(0, 4);
+    return unicos.length > 0 ? unicos : [medioPago];
+  })();
+
   // Acumuladores del RESUMEN, separando MERCANCÍA vs SERVICIO. Hacienda clasifica
   // cada línea por su CABYS (no por la unidad): el primer dígito 0-4 = mercancía,
   // 5-9 = servicio (construcciones y servicios en la clasificación CPC/CABYS).
   let totalServicesTaxable = 0, totalExemptServices = 0;
   let totalTaxedGoods = 0, totalExemptGoods = 0;
+  /* Exonerado va en su propio balde: NO es exento. Un exento no paga impuesto
+     por la naturaleza del bien; un exonerado sí lo debía y una autorización lo
+     liberó, y Hacienda los suma en renglones distintos del resumen. */
+  let totalExoneratedServices = 0, totalExoneratedGoods = 0;
   let totalTax = 0, totalSale = 0, totalDiscounts = 0;
   // Desglose de impuesto por código de tarifa (TotalDesgloseImpuesto).
   const taxByRate: Record<string, number> = {};
@@ -247,6 +339,9 @@ export function buildAlanubeDocument(
   }
 
   const shape = DISCOUNT_SHAPES[opts.discountShape ?? 0] ?? DISCOUNT_SHAPES[0];
+  /* La exoneración es del RECEPTOR y vale para todas sus líneas gravadas. */
+  const exoneracion = receptor?.exoneracion ?? null;
+  const formaExoneracion = EXEMPTION_SHAPES[opts.exemptionShape ?? 0] ?? EXEMPTION_SHAPES[0];
 
   const itemDetails = priced.map((l) => {
     const cantidad = Number(l.quantity);
@@ -270,9 +365,17 @@ export function buildAlanubeDocument(
     // línea quedan en cero y el cliente no paga nada por ella.
     const descuento = bonus ? montoTotal : 0;
     const base = r5(montoTotal - descuento);
+    /**
+     * EXONERACIÓN. Baja el IMPUESTO, no el precio.
+     *
+     * Se aplica a la línea con la tarifa que le toca: con tarifa 0 no hay nada
+     * que exonerar y `aplicarExoneracion` lo devuelve sin tocar —decir que se
+     * exoneró un impuesto que no se debía descuadra el resumen—.
+     */
+    const reparto = aplicarExoneracion(base, tarifa, exoneracion?.porcentaje ?? 0);
     // IVA y total de línea a PRECISIÓN PLENA (5 dec), sin redondear a 2: así
     // cuadran las validaciones exactas de Alanube (amount = base × fee, etc.).
-    const impuesto = r5(base * (tarifa / 100));
+    const impuesto = reparto.impuesto;
     const lineTotal = r5(base + impuesto);
 
     const cabys = String(l.cabys_code ?? '').replace(/\D/g, '');
@@ -281,7 +384,14 @@ export function buildAlanubeDocument(
     // `taxes` del ítem; tienen que coincidir o Alanube rechaza (ver abajo).
     const feeCode = tarifa > 0 ? rateCode(tarifa) : '10';
     if (tarifa > 0) {
-      if (esServicio) totalServicesTaxable += montoTotal; else totalTaxedGoods += montoTotal;
+      /* La línea se reparte en la MISMA proporción que su base: lo exonerado a
+         su balde y el resto al de gravado. Así gravado + exonerado = el monto
+         de la línea, y el impuesto del resumen es el que de verdad se cobró. */
+      const porcion = reparto.base > 0 ? reparto.baseExonerada / reparto.base : 0;
+      const exoMonto = r5(montoTotal * porcion);
+      const gravMonto = r5(montoTotal - exoMonto);
+      if (esServicio) { totalServicesTaxable += gravMonto; totalExoneratedServices += exoMonto; }
+      else { totalTaxedGoods += gravMonto; totalExoneratedGoods += exoMonto; }
     } else {
       if (esServicio) totalExemptServices += montoTotal; else totalExemptGoods += montoTotal;
     }
@@ -311,15 +421,45 @@ export function buildAlanubeDocument(
       // Para líneas con IVA 0% usamos el código EXENTA (10), NO "Tarifa 0%" (01):
       // con "01" Hacienda las clasifica como "No Sujetas" y el resumen (que las
       // suma como Exentas) no cuadra → rechazo -481/-485/-107.
-      taxes: [{ code: '01', feeCode, fee: Number(tarifa).toFixed(2), amount: money(impuesto) }],
+      /* taxes: code=01 (IVA), feeCode=código de tarifa, amount = el impuesto
+         que SE COBRA. La exoneración va ANIDADA acá adentro, que es donde la
+         pone Hacienda (LineaDetalle → Impuesto → Exoneracion), con el monto
+         del impuesto que se dejó de cobrar. */
+      taxes: [{
+        code: '01', feeCode, fee: Number(tarifa).toFixed(2), amount: money(impuesto),
+        ...(reparto.impuestoExonerado > 0 && exoneracion
+          ? formaExoneracion(exoneracion, money(reparto.impuestoExonerado))
+          : {}),
+      }],
     };
     if (bonus) Object.assign(item, shape(money(descuento), 'Bonificacion'));
     if (l.sku) item.commercialCode = [{ typeCode: '04', code: String(l.sku) }];
     return item;
   });
 
+  /**
+   * Los otros cargos se calculan ANTES del payload porque el resumen los suma:
+   * `buildTotals()` corre al construir el objeto, así que un `const` declarado
+   * más abajo quedaría en zona muerta y el documento reventaría al armarse.
+   */
+  const cargos = (inv.other_charges ?? [])
+    .map(x => ({ ...x, amount: r5(Number(x?.amount ?? 0)) }))
+    .filter(x => x.amount > 0);
+  const totalOtherCharges = cargos.reduce((t, x) => t + x.amount, 0);
+
   const saleCondition: Record<string, any> = { id: condicionVenta };
-  if (condicionVenta === '02') saleCondition.creditTerm = '30';
+  /**
+   * EL PLAZO DE LA VENTA A CRÉDITO, el de verdad.
+   *
+   * Estaba fijo en 30 días para toda venta a crédito. Un cliente con 60 días
+   * salía declarado a 30, y el plazo es justamente lo que dice cuándo se vuelve
+   * exigible el cobro. Se usa el del cliente; si no tiene, 30 sigue siendo el
+   * valor habitual en Costa Rica.
+   */
+  if (condicionVenta === '02') {
+    const dias = Math.round(Number(inv.credit_days));
+    saleCondition.creditTerm = String(Number.isFinite(dias) && dias > 0 ? dias : 30);
+  }
 
   const payload: Record<string, any> = {
     header: {
@@ -330,12 +470,63 @@ export function buildAlanubeDocument(
         numberOfDocument: padN(opts.numberOfDocument ?? '1', 10),
       },
       saleCondition,
-      paymentMethod: [{ id: medioPago }],
+      paymentMethod: mediosPago.map(id => ({ id })),
       senderEconomicActivity: String(emisor.economic_activity_code ?? '').trim(),
     },
     itemDetails,
     totals: buildTotals(),
   };
+
+  /**
+   * MONEDA Y TIPO DE CAMBIO.
+   *
+   * Solo se manda cuando NO es colones: un comprobante en CRC sale exactamente
+   * igual que antes —ni un campo de más—, y así cobrar en dólares no pone en
+   * riesgo las facturas de todos los días. Sin tipo de cambio no se manda la
+   * moneda: declarar dólares sin decir a cuánto estaba el dólar deja un
+   * comprobante que no se puede convertir, y Hacienda lo exige junto.
+   */
+  const moneda = String(inv.currency ?? 'CRC').trim().toUpperCase();
+  const tc = Number(inv.exchange_rate);
+  if (moneda && moneda !== 'CRC') {
+    if (!(Number.isFinite(tc) && tc > 0)) {
+      throw new Error(
+        `El comprobante va en ${moneda} pero no trae tipo de cambio. `
+        + 'Hacienda pide los dos juntos: sin el tipo de cambio el monto no se puede convertir a colones.',
+      );
+    }
+    payload.currency = { currencyCode: moneda, exchangeRate: money(tc) };
+  }
+
+  /**
+   * OTROS CARGOS: lo que se cobra y no es una venta.
+   *
+   * El del día a día es el **servicio 10%** del restaurante (código 05 del
+   * catálogo). Iba como una línea de producto, con un CAByS que no le
+   * corresponde, o no iba. Suma al total del comprobante y NO lleva IVA: el
+   * servicio no es una venta gravada.
+   */
+  if (cargos.length > 0) {
+    payload.otherCharges = cargos.map(x => {
+      const o: Record<string, any> = {
+        documentType: String(x.type ?? '05'),
+        detail: String(x.detail ?? 'Impuesto de servicio 10%').slice(0, 160),
+        chargeAmount: money(x.amount),
+      };
+      if (Number.isFinite(Number(x.percent)) && Number(x.percent) > 0) {
+        o.percentage = Number(Number(x.percent).toFixed(2));
+      }
+      /* El tercero solo cuando el cargo es DE un tercero (un timbre de colegio
+         profesional, por ejemplo). Mandarlo vacío lo rechaza el esquema. */
+      const ter = String(x.third_party_id ?? '').replace(/\D/g, '');
+      if (ter) {
+        o.thirdPartyIdentity = ter;
+        o.thirdPartyName = String(x.third_party_name ?? '').slice(0, 100);
+      }
+      return o;
+    });
+  }
+
 
   // sender.id → indica EXPLÍCITAMENTE con qué empresa emitir (confirmado en el
   // ejemplo oficial de createInvoice). Sin esto, Alanube usa la empresa 'main' de
@@ -378,6 +569,13 @@ export function buildAlanubeDocument(
     if (totalTaxable > 0) t.totalTaxable = money(totalTaxable);
     const totalExempt = totalExemptServices + totalExemptGoods;
     if (totalExempt > 0) t.totalExempt = money(totalExempt);
+    /* EXONERADO, en su propio renglón. Hacienda lo separa del exento porque son
+       cosas distintas, y el que revisa el comprobante necesita ver cuánto se
+       dejó de cobrar por una autorización y cuánto nunca se debía. */
+    if (totalExoneratedServices > 0) t.totalExoneratedServices = money(totalExoneratedServices);
+    if (totalExoneratedGoods > 0) t.totalExoneratedGoods = money(totalExoneratedGoods);
+    const totalExonerated = totalExoneratedServices + totalExoneratedGoods;
+    if (totalExonerated > 0) t.totalExonerated = money(totalExonerated);
     t.totalSale = money(totalSale);                 // suma de líneas sin IVA (bruto)
     // Con bonificaciones, venta neta = venta − descuentos. Sin ellas es lo mismo
     // que antes, así que las facturas normales no cambian de forma.
@@ -392,7 +590,9 @@ export function buildAlanubeDocument(
         code: '01', feeCode, totalTaxAmount: money(amt),
       }));
     }
-    t.totalVoucher = money(totalSale - totalDiscounts + totalTax);   // total del comprobante (con IVA)
+    /* Otros cargos: suman al total del comprobante y no llevan IVA. */
+    if (totalOtherCharges > 0) t.totalOtherCharges = money(totalOtherCharges);
+    t.totalVoucher = money(totalSale - totalDiscounts + totalTax + totalOtherCharges);
     return t;
   }
 
@@ -407,6 +607,13 @@ export function buildAlanubeDocument(
         identificationNumber: String(receptor.identification).replace(/\D/g, ''),
       };
     }
+    /**
+     * Receptor del EXTRANJERO: el catálogo de identificaciones llega al 04, y
+     * un pasaporte no entra ahí. Va en su campo de texto libre, que es lo que
+     * necesita una factura de exportación.
+     */
+    const foráneo = String(receptor.foreign_identification ?? '').trim();
+    if (!rec.identification && foráneo) rec.foreignIdentification = foráneo.slice(0, 20);
     if (receptor.email) rec.email = receptor.email;
     // La dirección del receptor es OPCIONAL en Hacienda. Solo la enviamos si la
     // ubicación está COMPLETA (provincia + cantón + distrito). Una dirección

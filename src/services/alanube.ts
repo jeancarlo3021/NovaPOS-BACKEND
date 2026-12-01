@@ -158,7 +158,32 @@ const EMIT_PATH: Record<string, string> = {
   ticket: '/tickets/v44',
   'credit-note': '/credit-notes/v44',
   'debit-note': '/debit-notes/v44',
+  /**
+   * Factura de COMPRA (08) y de EXPORTACIÓN (09).
+   *
+   * Los nombres salen del endpoint de PDF, que los documenta como
+   * `purchase-invoice` y `export-invoice`; la ruta de emisión sigue la misma
+   * convención que las otras cuatro (plural + /v44). Si Alanube las sirviera en
+   * singular, `emitDocument` reintenta con esa forma (ver `RUTA_ALTERNA`).
+   *
+   * La 08 es la autofactura: el negocio le compra a alguien que no está
+   * inscrito y emite el comprobante por él. La 09 es la exportación, que va con
+   * receptor del extranjero y en moneda extranjera.
+   */
+  'purchase-invoice': '/purchase-invoices/v44',
+  'export-invoice': '/export-invoices/v44',
 };
+
+/** Forma alterna de la ruta, por si el recurso está en singular. */
+const RUTA_ALTERNA: Record<string, string> = {
+  'purchase-invoice': '/purchase-invoice/v44',
+  'export-invoice': '/export-invoice/v44',
+};
+
+/** Tipos de comprobante que se pueden emitir. */
+export type AlanubeDocKind =
+  | 'invoice' | 'ticket' | 'credit-note' | 'debit-note'
+  | 'purchase-invoice' | 'export-invoice';
 
 /** Cliente Alanube atado a UN ambiente (sandbox/QA o producción). */
 function clientFor(env: AlanubeEnv, tokenOverride?: string | null) {
@@ -214,29 +239,44 @@ function clientFor(env: AlanubeEnv, tokenOverride?: string | null) {
     // emisores bajo el mismo token): para emitir con una de ellas hay que indicar
     // `idCompany`, igual que ya se hace al consultar el documento. Solo se manda
     // cuando `asCompany` viene en true, para no alterar el flujo de la principal.
-    emitDocument: (
-      kind: 'invoice' | 'ticket' | 'credit-note' | 'debit-note',
+    emitDocument: async (
+      kind: AlanubeDocKind,
       _payload: Record<string, any>,
       _companyId?: string,
       opts?: { asCompany?: boolean },
     ) => {
       const useCompany = opts?.asCompany && _companyId;
-      const path = useCompany
-        ? `${EMIT_PATH[kind]}?idCompany=${encodeURIComponent(String(_companyId))}`
-        : EMIT_PATH[kind];
+      const conEmpresa = (base: string) => useCompany
+        ? `${base}?idCompany=${encodeURIComponent(String(_companyId))}`
+        : base;
       // Se manda también por header: Alanube acepta ambas formas según el recurso.
       const headers = useCompany
         ? { idCompany: String(_companyId), 'X-Company-Id': String(_companyId) }
         : undefined;
-      return f(path, { method: 'POST', body: JSON.stringify(_payload), headers });
+      const init = { method: 'POST', body: JSON.stringify(_payload), headers } as const;
+      try {
+        return await f(conEmpresa(EMIT_PATH[kind]), { ...init });
+      } catch (e: any) {
+        /**
+         * Solo un 404/405 justifica reintentar con la otra ruta: significa que
+         * el recurso no está ahí. Un 400 es el documento, y repetirlo contra
+         * otra ruta emitiría dos veces lo mismo si la primera sí existía.
+         */
+        const alterna = RUTA_ALTERNA[kind];
+        if (alterna && e instanceof AlanubeError && (e.status === 404 || e.status === 405)) {
+          return await f(conEmpresa(alterna), { ...init });
+        }
+        throw e;
+      }
     },
     // Consulta el ESTATUS de un documento en CRI:
     //   GET /cri/v1/{recurso}/{id}   (recurso = invoices|tickets|credit-notes|
     //   debit-notes, SIN /v44; id = ULID). Probamos según el tipo.
-    getDocument: async (id: string, opts?: { kind?: 'invoice' | 'ticket' | 'credit-note' | 'debit-note'; companyId?: string; documents?: string }) => {
+    getDocument: async (id: string, opts?: { kind?: AlanubeDocKind; companyId?: string; documents?: string }) => {
       const res: Record<string, string> = {
         invoice: 'invoices', ticket: 'tickets',
         'credit-note': 'credit-notes', 'debit-note': 'debit-notes',
+        'purchase-invoice': 'purchase-invoices', 'export-invoice': 'export-invoices',
       };
       const order = opts?.kind
         ? [opts.kind, ...Object.keys(res).filter(k => k !== opts.kind)]

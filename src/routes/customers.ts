@@ -26,7 +26,55 @@ const CustomerSchema = z.object({
   credit_enabled:      z.boolean().optional(),
   credit_limit:        z.number().nonnegative().optional(),
   exclude_from_cash_close: z.boolean().optional(),
+  /**
+   * EXONERACIÓN DEL IVA (migración 155).
+   *
+   * Lo que el cliente trae autorizado, para que el comprobante lo pueda
+   * declarar. Es el dato que decide cuánto impuesto se cobra, así que se guarda
+   * en el cliente y la emisión lo lee de acá: no se acepta en el cuerpo de la
+   * emisión, donde cualquiera podría exonerarse una venta.
+   */
+  exoneration_type:        z.string().optional().nullable(),
+  exoneration_number:      z.string().optional().nullable(),
+  exoneration_institution: z.string().optional().nullable(),
+  exoneration_institution_other: z.string().optional().nullable(),
+  exoneration_date:        z.string().optional().nullable().or(z.literal('')),
+  exoneration_percent:     z.number().min(0).max(100).optional().nullable(),
+  exoneration_article:     z.string().optional().nullable(),
+  exoneration_expires_on:  z.string().optional().nullable().or(z.literal('')),
+  /** Días de plazo de sus ventas a crédito (antes iban 30 para todos). */
+  credit_days:             z.number().int().min(1).max(365).optional().nullable(),
 });
+
+/**
+ * Las columnas de la migración 155, por si todavía no corrió.
+ *
+ * Guardar un cliente no puede fallar porque falte una columna de una función
+ * que ese negocio no está usando: si la base se queja de una de estas, se
+ * reintenta sin ellas y queda dicho en el registro.
+ */
+const COLS_155 = [
+  'exoneration_type', 'exoneration_number', 'exoneration_institution',
+  'exoneration_institution_other', 'exoneration_date', 'exoneration_percent',
+  'exoneration_article', 'exoneration_expires_on', 'credit_days',
+] as const;
+
+/** Saca las columnas de la 155 y avisa. Las fechas vacías van como null. */
+function sinColumnas155<T extends Record<string, any>>(row: T): T {
+  const copia: Record<string, any> = { ...row };
+  for (const k of COLS_155) delete copia[k];
+  console.warn('[customers] sin la migración 155: el cliente se guarda sin exoneración ni plazo');
+  return copia as T;
+}
+
+/** Una fecha vacía es null, no cadena vacía: la columna es DATE. */
+function fechasLimpias<T extends Record<string, any>>(row: T): T {
+  const copia: Record<string, any> = { ...row };
+  for (const k of ['exoneration_date', 'exoneration_expires_on']) {
+    if (copia[k] === '') copia[k] = null;
+  }
+  return copia as T;
+}
 
 // ── Zonas (lista administrable) ──────────────────────────────────────────────
 customers.get('/zones', async (c) => {
@@ -121,8 +169,11 @@ customers.post('/', async (c) => {
     const body = await c.req.json();
     const parsed = CustomerSchema.safeParse(body);
     if (!parsed.success) return fail(c, parsed.error.message, 422);
-    const row = { ...parsed.data, tenant_id: tenantId, email: parsed.data.email || null };
-    const { data, error } = await db.from('customers').insert(row).select().single();
+    const row = fechasLimpias({ ...parsed.data, tenant_id: tenantId, email: parsed.data.email || null });
+    let { data, error } = await db.from('customers').insert(row).select().single();
+    if (error && /exoneration_|credit_days/.test(error.message ?? '')) {
+      ({ data, error } = await db.from('customers').insert(sinColumnas155(row)).select().single());
+    }
     if (error) throw new Error(error.message);
     return ok(c, data, 201);
   } catch (err: any) { return fail(c, err.message, 500); }
@@ -136,9 +187,13 @@ customers.put('/:id', async (c) => {
     const body = await c.req.json();
     const parsed = CustomerSchema.partial().safeParse(body);
     if (!parsed.success) return fail(c, parsed.error.message, 422);
-    const { data, error } = await db.from('customers')
-      .update({ ...parsed.data, updated_at: new Date().toISOString() })
-      .eq('id', id).eq('tenant_id', tenantId).select().single();
+    const cambios = fechasLimpias({ ...parsed.data, updated_at: new Date().toISOString() });
+    let { data, error } = await db.from('customers')
+      .update(cambios).eq('id', id).eq('tenant_id', tenantId).select().single();
+    if (error && /exoneration_|credit_days/.test(error.message ?? '')) {
+      ({ data, error } = await db.from('customers')
+        .update(sinColumnas155(cambios)).eq('id', id).eq('tenant_id', tenantId).select().single());
+    }
     if (error) throw new Error(error.message);
     return ok(c, data);
   } catch (err: any) { return fail(c, err.message, 500); }

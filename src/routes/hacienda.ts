@@ -4,7 +4,13 @@ import { insertarAjustes } from '../utils/stockAjustes.js';
 import { ok, fail } from '../utils/response.js';
 import { tipoComprobante, type FELine } from '../services/feDocument.js';
 import { alanube, AlanubeError, tenantAlanubeToken } from '../services/alanube.js';
+import type { AlanubeDocKind } from '../services/alanube.js';
 import { buildAlanubeDocument, DISCOUNT_SHAPES, isDiscountShapeError, NOTE_SHAPES, isNoteShapeError } from '../services/alanubeDocument.js';
+import {
+  revisarExoneracion, aplicarExoneracion, EXEMPTION_SHAPES, isExemptionShapeError,
+  type ExoneracionAplicable,
+} from '../services/feExoneracion.js';
+import { exoneracionDelCliente, cargosDelComprobante, mediosDePago } from '../services/feEntradas.js';
 import { endOfDay } from '../utils/dateRange.js';
 import { sendEmail } from '../services/emailService.js';
 import { comprobanteEmailHtml, comprobanteEmailAsunto, type DatosCorreoComprobante } from '../services/comprobanteEmail.js';
@@ -707,14 +713,38 @@ function feCompanyId(cfg: any): string | undefined {
 }
 
 /** Tipo de documento (columna) → kind de Alanube para consultar el recurso. */
-function feKindOf(documentType?: string | null): 'invoice' | 'ticket' | 'credit-note' | 'debit-note' {
+function feKindOf(documentType?: string | null): AlanubeDocKind {
   switch (String(documentType ?? '')) {
-    case 'factura_electronica': return 'invoice';
-    case 'nota_credito':        return 'credit-note';
-    case 'nota_debito':         return 'debit-note';
-    default:                    return 'ticket';   // tiquete_electronico y otros
+    case 'factura_electronica':  return 'invoice';
+    case 'nota_credito':         return 'credit-note';
+    case 'nota_debito':          return 'debit-note';
+    case 'factura_compra':       return 'purchase-invoice';
+    case 'factura_exportacion':  return 'export-invoice';
+    default:                     return 'ticket';   // tiquete_electronico y otros
   }
 }
+
+/**
+ * LOS TIPOS DE COMPROBANTE QUE SE PUEDEN EMITIR, en un solo lugar.
+ *
+ * El código venía preguntando `document_type === 'factura_electronica' ? '01' :
+ * '04'` en cada camino, así que agregar un tipo significaba encontrar todos
+ * esos ternarios. Los dos nuevos:
+ *
+ *  · **08, factura de compra** (autofactura): el negocio le compra a alguien
+ *    que no está inscrito —un agricultor, un pequeño taller— y emite el
+ *    comprobante EN SU NOMBRE para poder deducir la compra. El «receptor» del
+ *    documento es ese proveedor.
+ *  · **09, factura de exportación**: venta a un cliente del extranjero. Va con
+ *    receptor foráneo (identificación de texto libre) y normalmente en dólares,
+ *    que es por lo que necesitaba la moneda del comprobante.
+ */
+export const TIPOS_COMPROBANTE: Record<string, { tipo: string; kind: AlanubeDocKind; label: string }> = {
+  tiquete_electronico: { tipo: '04', kind: 'ticket', label: 'Tiquete electrónico' },
+  factura_electronica: { tipo: '01', kind: 'invoice', label: 'Factura electrónica' },
+  factura_compra: { tipo: '08', kind: 'purchase-invoice', label: 'Factura de compra (autofactura)' },
+  factura_exportacion: { tipo: '09', kind: 'export-invoice', label: 'Factura de exportación' },
+};
 
 /** Mapea el status de Alanube / Hacienda a fe_status. */
 function mapAlanubeStatus(s: any): string {
@@ -732,7 +762,7 @@ function mapAlanubeStatus(s: any): string {
 /** Consulta el estado de un documento en Alanube por su id (ULID). Devuelve
  *  también la clave real de Hacienda (50 díg) y el estado CRUDO (para depurar).
  *  Exportada para reusarla desde la pasarela de FE externa (feExternal.ts). */
-export async function alanubeDocStatus(client: ReturnType<typeof alanube.forEnv>, docId: string, opts?: { kind?: 'invoice' | 'ticket' | 'credit-note' | 'debit-note'; companyId?: string }): Promise<{ status: string; rawStatus: any; clave: string | null; error: string | null; raw: any }> {
+export async function alanubeDocStatus(client: ReturnType<typeof alanube.forEnv>, docId: string, opts?: { kind?: AlanubeDocKind; companyId?: string }): Promise<{ status: string; rawStatus: any; clave: string | null; error: string | null; raw: any }> {
   const doc: any = await client.getDocument(docId, opts);
   const d = doc?.document ?? doc?.invoice ?? doc?.ticket ?? doc?.creditNote ?? doc?.debitNote ?? doc?.data ?? doc;
   // En CRI el estado de HACIENDA viene en `legalStatus` (ACCEPTED/REJECTED); el
@@ -4152,9 +4182,6 @@ hacienda.post('/emit-direct', async (c) => {
       Number(l.quantity) > 0 && Number(l.unit_price) >= 0);
     const r2 = (n: number) => Math.round(n * 100) / 100;
     const subtotal = r2(vendidas.reduce((s: number, l: any) => s + netoDe(l), 0));
-    const taxAmount = vendidas.reduce(
-      (s: number, l: any) => s + r2(netoDe(l) * (Number(l.iva_rate ?? 0) / 100)), 0);
-    const total = r2(subtotal + taxAmount);
     // Lo que se rebajó en total (bruto − neto de cada línea vendida).
     const discountTotal = r2(vendidas.reduce(
       (s: number, l: any) => s + ((Number(l.quantity) || 0) * (Number(l.unit_price) || 0) - netoDe(l)), 0));
@@ -4169,12 +4196,88 @@ hacienda.post('/emit-direct', async (c) => {
         }
       : null;
     const receptorConCedula = !!(receptor?.identification && receptor?.identification_type);
-    const tipoDoc = b.document_type === 'factura_electronica' ? '01' : '04';
-    if (tipoDoc === '01' && !receptorConCedula) {
-      return fail(c, 'Para Factura Electrónica el cliente debe tener cédula. Seleccioná un cliente con identificación o emití como tiquete.', 422);
+    /* El tipo pedido, si es uno de los que se sabe emitir. */
+    const pedido = TIPOS_COMPROBANTE[String(b.document_type ?? '')]
+      ?? TIPOS_COMPROBANTE.tiquete_electronico;
+    const tipoDoc = pedido.tipo;
+    const docType = Object.keys(TIPOS_COMPROBANTE).find(k => TIPOS_COMPROBANTE[k].tipo === tipoDoc)!;
+    /**
+     * Quién tiene que estar identificado.
+     *
+     * La factura (01) y la de compra (08) necesitan al otro con cédula: la 01
+     * porque el cliente la usa para su declaración, y la 08 porque el
+     * «receptor» es el proveedor al que se le está autofacturando —sin su
+     * cédula no hay a quién atribuir la compra—. La exportación (09) admite un
+     * receptor del extranjero, que no tiene cédula de acá sino identificación
+     * foránea; el tiquete (04) no necesita a nadie.
+     */
+    if ((tipoDoc === '01' || tipoDoc === '08') && !receptorConCedula) {
+      return fail(c, tipoDoc === '08'
+        ? 'La factura de compra necesita la cédula del proveedor al que se le autofactura.'
+        : 'Para Factura Electrónica el cliente debe tener cédula. Seleccioná un cliente con identificación o emití como tiquete.', 422);
     }
-    const docType = tipoDoc === '01' ? 'factura_electronica' : 'tiquete_electronico';
+    if (tipoDoc === '09' && !receptorConCedula && !String(b.customer?.foreign_identification ?? '').trim()) {
+      return fail(c, 'La factura de exportación necesita identificar al cliente del extranjero: '
+        + 'su cédula si la tiene, o su identificación foránea (pasaporte o tax id).', 422);
+    }
     const payment: string = ['cash', 'card', 'sinpe', 'credit', 'check', 'transfer', 'third_party', 'digital', 'other'].includes(b.payment_method) ? b.payment_method : 'cash';
+
+    /**
+     * LA EXONERACIÓN SALE DE LA BASE, NUNCA DEL CUERPO DEL PEDIDO.
+     *
+     * Es el único dato de esta ruta que decide cuánto impuesto se cobra, así
+     * que no puede venir del navegador: un pedido armado a mano podría
+     * exonerarse el IVA de cualquier venta. Se lee del cliente guardado, por su
+     * id, y si está incompleta o vencida NO se aplica y se dice por qué —
+     * aplicarla a medias sería un impuesto rebajado sin el documento que lo
+     * autoriza.
+     */
+    const { exoneracion, faltantes: exoFaltantes, creditDays } =
+      await exoneracionDelCliente(tenantId, b.customer?.id ?? null);
+    /* Otros cargos (servicio 10%, timbres) y los medios de pago del cobro. */
+    const cargos = cargosDelComprobante(b.other_charges);
+    const cargosTotal = cargos.reduce((t, x) => t + x.amount, 0);
+    const pagos = mediosDePago(b.payments, payment);
+
+    /**
+     * EL IMPUESTO DE LA FACTURA ES EL QUE SE COBRÓ, no el de tarifa plena.
+     *
+     * Con un cliente exonerado, el comprobante declara menos impuesto; si la
+     * factura guardada siguiera con el IVA completo, la venta quedaría
+     * registrada por más de lo que el cliente pagó —y con ella la caja, el
+     * cierre y los reportes—. Es el mismo error que ya cometimos una vez con la
+     * marca «no enviar a Hacienda», en sentido contrario: los totales que se
+     * guardan y los que se declaran tienen que salir de la misma cuenta.
+     */
+    const impuestoDe = (l: any) => aplicarExoneracion(
+      netoDe(l), Number(l.iva_rate ?? 0), exoneracion?.porcentaje ?? 0);
+    const taxAmount = vendidas.reduce((s: number, l: any) => s + r2(impuestoDe(l).impuesto), 0);
+    /* Lo que se dejó de cobrar: va en la factura para que el contador lo vea. */
+    const exoneradoTotal = r2(vendidas.reduce(
+      (s: number, l: any) => s + impuestoDe(l).impuestoExonerado, 0));
+    /* Los otros cargos suman al total: el servicio 10% lo paga el cliente. */
+    const total = r2(subtotal + taxAmount + cargosTotal);
+
+    /**
+     * MONEDA y columnas de la migración 155, aparte.
+     *
+     * Si esa migración todavía no corrió, el insert fallaría por una columna
+     * que no existe y el negocio no podría facturar. Se intenta con ellas y, si
+     * la base se queja de una, se reintenta sin el bloque: se pierde el detalle
+     * guardado, no la venta.
+     */
+    const moneda = String(b.currency ?? 'CRC').trim().toUpperCase() || 'CRC';
+    const tipoCambio = Number(b.exchange_rate);
+    if (moneda !== 'CRC' && !(Number.isFinite(tipoCambio) && tipoCambio > 0)) {
+      return fail(c, `El comprobante va en ${moneda} pero no trae tipo de cambio. `
+        + 'Hacienda los pide juntos: sin el tipo de cambio el monto no se puede convertir a colones.', 422);
+    }
+    const colsOpcionales: Record<string, any> = {
+      currency: moneda,
+      exchange_rate: moneda !== 'CRC' ? tipoCambio : null,
+      ...(exoneradoTotal > 0 ? { exoneration_amount: exoneradoTotal, exoneration_detail: exoneracion } : {}),
+      ...(cargosTotal > 0 ? { other_charges: cargos, other_charges_total: cargosTotal } : {}),
+    };
 
     // Crear factura (consecutivo único). El piso = consecutivo inicial configurado
     // en Datos de FE (para continuar la numeración migrada de otro sistema).
@@ -4194,16 +4297,29 @@ hacienda.post('/emit-direct', async (c) => {
         invoice_number: finalNumber,
         subtotal, discount_amount: Math.max(0, discountTotal), tax_amount: taxAmount, total,
         payment_method: payment,
+        /* Pago dividido: se guardan los pagos para que el cierre reparta por
+           método lo que de verdad entró por cada uno. */
+        payments: pagos.length > 0 ? pagos : null,
         customer_id: b.customer?.id ?? null,
         customer_name: b.customer?.name ?? null,
         document_type: docType,
         notes: b.notes ?? null,
+        ...colsOpcionales,
         // Hora de Costa Rica como "wall clock" (sin zona), igual que el POS, para
         // que la bitácora/FE facturas la muestren en hora CR (no UTC +6h).
         issued_at: b.issued_at ?? new Date(Date.now() - 6 * 3600 * 1000).toISOString().replace('Z', ''),
       }).select().single();
       if (!res.error) { inv = res.data; break; }
       invErr = res.error;
+      /* Columna que no existe (migración 155 sin correr): se reintenta sin el
+         detalle de exoneración y cargos. La venta vale más que el detalle. */
+      if (/exoneration_|other_charges/.test(invErr?.message ?? '')) {
+        for (const k of ['exoneration_amount', 'exoneration_detail', 'other_charges', 'other_charges_total']) {
+          delete colsOpcionales[k];
+        }
+        console.warn('[fe-pos] sin migración 155: la factura se guarda sin el detalle de exoneración/cargos');
+        continue;
+      }
       if (!(String(invErr?.code) === '23505' || /duplicate/i.test(invErr?.message ?? ''))) break;
       finalNumber = await nextInvoiceNumber(tenantId, attempt + 1, consecFloor);
     }
@@ -4292,17 +4408,39 @@ hacienda.post('/emit-direct', async (c) => {
       economic_activity_code: cfg.economic_activity_code ?? '',
       proveedor_sistemas: (await globalProveedorSistemas()) || cfg.proveedor_sistemas || '',
     };
-    const invForDoc = { invoice_number: inv.invoice_number, issued_at: inv.issued_at, payment_method: payment, document_type: docType, total };
+    const invForDoc = {
+      invoice_number: inv.invoice_number, issued_at: inv.issued_at,
+      payment_method: payment, document_type: docType, total,
+      /* Lo nuevo del comprobante: pago dividido, moneda, plazo real del
+         cliente, condición de venta y otros cargos. */
+      payments: pagos.length > 0 ? pagos : null,
+      currency: moneda,
+      exchange_rate: moneda !== 'CRC' ? tipoCambio : null,
+      credit_days: creditDays,
+      sale_condition: String(b.sale_condition ?? '').trim() || null,
+      other_charges: cargos,
+      notes: b.notes ?? null,
+    };
 
     // ── Proveedor ALANUBE ─────────────────────────────────────────────────────
     if (provider === 'alanube') {
-      const kind = tipoDoc === '01' ? 'invoice' : 'ticket';
+      const kind = pedido.kind;
       // El consecutivo se resuelve ANTES de armar el documento porque también lo
       // necesita la clave del comprobante simulado de la demo.
       const consecReservado = preview ? FAKE_CONSECUTIVO : await reserveConsecutivo(
         tenantId, tipoDoc, consecFloor, String(cfg.sucursal ?? '1'), terminalOf(c, cfg));
-      const doc = buildAlanubeDocument(emisor, invForDoc as any, lines, receptor as any, {
+      /* El receptor va con SU exoneración: vale para todas sus líneas gravadas. */
+      const receptorDoc = receptor
+        ? {
+            ...receptor,
+            exoneracion,
+            foreign_identification: b.customer?.foreign_identification ?? null,
+          }
+        : null;
+      const savedExo = Number(cfg.alanube_exemption_shape ?? 0) || 0;
+      const armar = (exoIdx: number) => buildAlanubeDocument(emisor, invForDoc as any, lines, receptorDoc as any, {
         tipoDoc,
+        exemptionShape: exoIdx,
         headquarters: cfg.sucursal, terminal: terminalOf(c, cfg),
         // En la prueba se usa un consecutivo imaginario: reservar uno de verdad
         // lo quemaría y dejaría un hueco en la numeración por haber ensayado.
@@ -4311,6 +4449,7 @@ hacienda.post('/emit-direct', async (c) => {
         senderId: (String(cfg.environment ?? 'production') === 'sandbox'
           ? cfg.alanube_company_id_sandbox : cfg.alanube_company_id_production) ?? cfg.alanube_company_id,
       });
+      let doc = armar(savedExo);
 
       if (preview) {
         return ok(c, {
@@ -4323,7 +4462,16 @@ hacienda.post('/emit-direct', async (c) => {
           ambiente: env,
           totales: { subtotal, iva: taxAmount, total },
           lineas: lines.length,
-          faltantes: previewChecks(cfg, emisor, receptor, lines, tipoDoc),
+          faltantes: [
+          ...previewChecks(cfg, emisor, receptor, lines, tipoDoc),
+          /* La exoneración a medias NO se aplica, y quien factura tiene que
+             saberlo ANTES de cobrar: si no, ve el IVA completo sin explicación
+             y el cliente exonerado reclama con razón. */
+          ...exoFaltantes.map(x => `Exoneración del cliente: ${x} Se emitirá con el IVA completo.`),
+        ],
+        exoneracion: exoneracion
+          ? { porcentaje: exoneracion.porcentaje, impuesto_exonerado: exoneradoTotal }
+          : null,
           documento: doc,
         });
       }
@@ -4349,7 +4497,42 @@ hacienda.post('/emit-direct', async (c) => {
       }
 
       try {
-        const resp: any = await alanube.forTenant(cfg).emitDocument(kind as any, doc, feCompanyId(cfg), { asCompany: cfg.alanube_company_type === 'associated' });
+        /**
+         * EMISIÓN, reintentando la forma del bloque de exoneración.
+         *
+         * El nombre camelCase de ese bloque en Alanube no está publicado (ver
+         * `EXEMPTION_SHAPES`). Un 400 de validación significa que el documento
+         * NO se creó, así que se puede volver a intentar con otra forma sin
+         * duplicar nada ni quemar numeración —el consecutivo ya está reservado
+         * y es el mismo en todos los intentos—.
+         *
+         * Sin exoneración no hay reintento: el documento sale igual que siempre.
+         */
+        const formas = exoneracion
+          ? [savedExo, ...EXEMPTION_SHAPES.map((_, i) => i).filter(i => i !== savedExo)]
+          : [savedExo];
+        let resp: any = null, ultimo: any = null;
+        for (let i = 0; i < formas.length; i++) {
+          doc = armar(formas[i]);
+          try {
+            resp = await alanube.forTenant(cfg).emitDocument(kind, doc, feCompanyId(cfg), { asCompany: cfg.alanube_company_type === 'associated' });
+            if (formas[i] !== savedExo) {
+              /* Se recuerda la que funcionó, para que la próxima salga de una. */
+              await db.from('settings').update({
+                config: { ...cfg, alanube_exemption_shape: formas[i] },
+                updated_at: new Date().toISOString(),
+              }).eq('tenant_id', tenantId).eq('type', 'electronic-invoice').then(() => {}, () => {});
+            }
+            ultimo = null;
+            break;
+          } catch (e: any) {
+            ultimo = e;
+            const msg = e instanceof AlanubeError ? e.message : (e?.message ?? '');
+            if (exoneracion && isExemptionShapeError(msg) && i + 1 < formas.length) continue;
+            break;
+          }
+        }
+        if (ultimo) throw ultimo;
         const docObj = resp?.ticket ?? resp?.invoice ?? resp?.document ?? resp?.data ?? resp;
         const docId = docObj?.id ?? deepFind(resp, /(^id$|_id$|documentId$)/i, 10) ?? null;
         const clave = docObj?.key ?? docObj?.clave ?? deepFind(resp, /(clave|^key$)/i, 40) ?? null;
