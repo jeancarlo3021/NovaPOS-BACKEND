@@ -36,7 +36,15 @@ const ProgramaSchema = z.object({
   colones_per_point: z.number().positive().optional(),
   points_goal: z.number().int().min(1).max(1_000_000).optional(),
   reward_text: z.string().min(1).max(160).optional(),
+  /**
+   * Qué es el premio. `producto` lo entrega del catálogo (el canje puede meterlo
+   * al carrito en ₡0 y el inventario baja solo); `descuento` rebaja la venta de
+   * ese momento; `texto` es lo que no está en el catálogo.
+   */
+  reward_type: z.enum(['texto', 'producto', 'descuento']).optional(),
   reward_product_id: z.string().uuid().nullable().optional(),
+  reward_discount_pct: z.number().min(0.01).max(100).nullable().optional(),
+  reward_discount_amount: z.number().positive().nullable().optional(),
   design: z.record(z.any()).optional(),
   expires_days: z.number().int().min(1).max(3650).nullable().optional(),
   is_active: z.boolean().optional(),
@@ -251,6 +259,7 @@ async function mover(tenantId: string, card: any, prog: any, m: {
   kind: 'gana' | 'canje' | 'ajuste'; amount: number;
   invoice_id?: string | null; invoice_total?: number | null;
   note?: string | null; created_by?: string | null;
+  reward_type?: string | null; reward_detail?: unknown;
 }) {
   const campo = prog.mode === 'sellos' ? 'stamps' : 'points';
   const saldoAntes = Number(card[campo]) || 0;
@@ -261,8 +270,20 @@ async function mover(tenantId: string, card: any, prog: any, m: {
     invoice_id: m.invoice_id ?? null,
     invoice_total: m.invoice_total ?? null,
     note: m.note ?? null, created_by: m.created_by ?? null,
+    ...(m.reward_type ? { reward_type: m.reward_type, reward_detail: m.reward_detail ?? null } : {}),
   });
   if (error) {
+    /* Sin la migración 159 esas dos columnas no existen todavía: el canje vale
+       más que el detalle, así que se reintenta sin ellas. */
+    if (/reward_type|reward_detail/.test(error.message ?? '')) {
+      const { error: e2 } = await db.from('loyalty_movements').insert({
+        tenant_id: tenantId, card_id: card.id, kind: m.kind, amount: m.amount,
+        balance_after: Math.max(0, saldoAntes + m.amount),
+        invoice_id: m.invoice_id ?? null, invoice_total: m.invoice_total ?? null,
+        note: m.note ?? null, created_by: m.created_by ?? null,
+      });
+      if (!e2) return { repetido: false, saldo: await recalcular(card.id, prog.mode) };
+    }
     /* El índice único de «una venta suma una sola vez». No es un error: es la
        protección haciendo su trabajo, y quien llamó tiene que poder saberlo. */
     if (/loyalty_movements_una_por_venta|duplicate|unique/i.test(error.message ?? '')) {
@@ -315,6 +336,72 @@ puntos.post('/tarjetas/:id/sumar', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+/** El premio del programa, resuelto: texto, producto del catálogo o descuento. */
+export interface Recompensa {
+  tipo: 'texto' | 'producto' | 'descuento';
+  texto: string;
+  product_id?: string | null;
+  product_name?: string | null;
+  /** Precio de lista del producto: es lo que el premio le CUESTA al negocio. */
+  product_price?: number | null;
+  descuento_pct?: number | null;
+  descuento_monto?: number | null;
+}
+
+/**
+ * QUÉ SE ENTREGA AL CANJEAR.
+ *
+ * Con un producto se trae su nombre y su precio del catálogo: el nombre para
+ * que el tiquete del canje diga qué se entregó, y el precio porque es lo que
+ * el premio le cuesta al negocio —sin eso, el programa de lealtad es un gasto
+ * que no aparece en ningún lado—.
+ *
+ * Si el producto se borró del catálogo, el premio NO desaparece: se cae al
+ * texto configurado. Un cliente que juntó diez sellos no se puede quedar sin
+ * premio porque alguien depuró el inventario.
+ */
+async function premioDelPrograma(tenantId: string, prog: any): Promise<Recompensa> {
+  const texto = String(prog.reward_text ?? 'Premio');
+  const tipo = String(prog.reward_type ?? 'texto');
+
+  if (tipo === 'producto' && prog.reward_product_id) {
+    try {
+      const { data } = await db.from('products')
+        .select('id, name, unit_price').eq('id', prog.reward_product_id)
+        .eq('tenant_id', tenantId).maybeSingle();
+      if (data) {
+        return {
+          tipo: 'producto', texto: String((data as any).name ?? texto),
+          product_id: String((data as any).id),
+          product_name: String((data as any).name ?? ''),
+          product_price: Number((data as any).unit_price) || 0,
+        };
+      }
+    } catch { /* se cae al texto */ }
+    return { tipo: 'texto', texto };
+  }
+
+  if (tipo === 'descuento') {
+    const pct = Number(prog.reward_discount_pct);
+    const monto = Number(prog.reward_discount_amount);
+    if (Number.isFinite(pct) && pct > 0) {
+      return { tipo: 'descuento', texto: `${pct}% de descuento`, descuento_pct: pct };
+    }
+    if (Number.isFinite(monto) && monto > 0) {
+      return {
+        tipo: 'descuento',
+        texto: `₡${Math.round(monto).toLocaleString('es-CR')} de descuento`,
+        descuento_monto: monto,
+      };
+    }
+    /* Configurado como descuento pero sin número: se entrega el texto, que es
+       mejor que entregar un descuento de cero y que el cliente lo vea. */
+    return { tipo: 'texto', texto };
+  }
+
+  return { tipo: 'texto', texto };
+}
+
 // ── POST /tarjetas/:id/canjear ────────────────────────────────────────────
 puntos.post('/tarjetas/:id/canjear', async (c) => {
   try {
@@ -330,15 +417,24 @@ puntos.post('/tarjetas/:id/canjear', async (c) => {
       return fail(c, `Todavía no llega al premio: ${e.texto.toLowerCase()}.`, 422);
     }
     const costo = costoDelCanje(prog as Programa);
+    const premio = await premioDelPrograma(tenantId, prog);
     const r = await mover(tenantId, card, prog, {
       kind: 'canje', amount: -costo,
-      note: String(prog.reward_text ?? 'Premio'),
+      note: premio.texto,
+      /* Lo que se entregó HOY, copiado: el programa puede cambiar de premio
+         mañana y el historial tiene que seguir diciendo lo de ayer. */
+      reward_type: premio.tipo, reward_detail: premio,
       created_by: c.get('userId'),
     });
     const fresca = { ...(card as any), [prog.mode === 'sellos' ? 'stamps' : 'points']: r.saldo };
     return ok(c, {
-      canjeado: costo, premio: prog.reward_text, saldo: r.saldo,
-      reward_product_id: prog.reward_product_id ?? null,
+      canjeado: costo, saldo: r.saldo,
+      premio: premio.texto,
+      /* El premio completo: con esto la caja puede meter el producto al
+         carrito en ₡0 o aplicar el descuento, en vez de que el cajero tenga
+         que acordarse. */
+      recompensa: premio,
+      tarjeta: { codigo: (card as any).code, nombre: (card as any).holder_name ?? null },
       estado: estadoDeTarjeta(prog as Programa, fresca),
     });
   } catch (err: any) { return fail(c, err.message, 500); }
@@ -374,6 +470,103 @@ puntos.get('/resumen', async (c) => {
       meta: metaDe(prog as Programa),
     });
   } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+/**
+ * GET /reporte — EL USO DEL PROGRAMA EN EL TIEMPO.
+ *
+ * El resumen contesta «cómo va hoy». Esto contesta la pregunta que de verdad
+ * decide si el programa sigue: **¿está funcionando o se está apagando?** Un
+ * programa de lealtad no muere de golpe, se apaga: se dan menos tarjetas, se
+ * sella menos, y el día que alguien mira ya nadie lo usa hace tres meses.
+ *
+ * Por eso va por semana y no por mes: con meses, para ver una tendencia hay
+ * que esperar un trimestre.
+ */
+puntos.get('/reporte', async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    const prog = await programaDe(tenantId);
+    if (!prog) return ok(c, { programa: null });
+
+    const dias = Math.min(365, Math.max(7, Number(c.req.query('dias')) || 90));
+    const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
+
+    const { data: movs } = await db.from('loyalty_movements')
+      .select('kind, amount, card_id, invoice_total, created_at')
+      .eq('tenant_id', tenantId).gte('created_at', desde)
+      .order('created_at', { ascending: true }).limit(20000);
+    const filas = (movs ?? []) as any[];
+
+    /** Lunes de la semana de esa fecha, en hora de Costa Rica. */
+    const semanaDe = (iso: string) => {
+      const d = new Date(new Date(iso).toLocaleString('en-US', { timeZone: 'America/Costa_Rica' }));
+      const lunes = new Date(d);
+      lunes.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+      return lunes.toISOString().slice(0, 10);
+    };
+
+    const porSemana = new Map<string, { sellos: number; canjes: number; clientes: Set<string>; vendido: number }>();
+    for (const m of filas) {
+      const k = semanaDe(m.created_at);
+      const w = porSemana.get(k) ?? { sellos: 0, canjes: 0, clientes: new Set<string>(), vendido: 0 };
+      if (m.kind === 'gana') { w.sellos += Number(m.amount) || 0; w.vendido += Number(m.invoice_total) || 0; }
+      if (m.kind === 'canje') w.canjes += 1;
+      w.clientes.add(String(m.card_id));
+      porSemana.set(k, w);
+    }
+
+    /* Las tarjetas que más se usan, con su nombre. */
+    const porTarjeta = new Map<string, { gana: number; canjes: number }>();
+    for (const m of filas) {
+      const t = porTarjeta.get(String(m.card_id)) ?? { gana: 0, canjes: 0 };
+      if (m.kind === 'gana') t.gana += Number(m.amount) || 0;
+      if (m.kind === 'canje') t.canjes += 1;
+      porTarjeta.set(String(m.card_id), t);
+    }
+    const topIds = [...porTarjeta.entries()].sort((a, b) => b[1].gana - a[1].gana).slice(0, 10).map(x => x[0]);
+    const nombres = new Map<string, any>();
+    if (topIds.length) {
+      const { data } = await db.from('loyalty_cards')
+        .select('id, code, holder_name, stamps, points, rewards_given').in('id', topIds);
+      for (const t of (data ?? []) as any[]) nombres.set(t.id, t);
+    }
+
+    /**
+     * LO QUE EL PROGRAMA MOVIÓ EN PLATA.
+     *
+     * Es la única cifra con la que se puede decidir si vale la pena: cuánto se
+     * vendió en ventas que llevaron sello. No dice que esas ventas pasaron POR
+     * el programa —habría que comparar contra quien no tiene tarjeta—, y la
+     * pantalla lo aclara en vez de presentarlo como un retorno.
+     */
+    const vendido = filas.reduce((s, m) => s + (Number(m.invoice_total) || 0), 0);
+
+    return ok(c, {
+      programa: { mode: prog.mode, meta: metaDe(prog as Programa), reward_text: prog.reward_text },
+      dias,
+      semanas: [...porSemana.entries()].sort().map(([semana, w]) => ({
+        semana, sellos: w.sellos, canjes: w.canjes, clientes: w.clientes.size,
+        vendido: Math.round(w.vendido),
+      })),
+      total_sellos: filas.filter(m => m.kind === 'gana').reduce((s, m) => s + (Number(m.amount) || 0), 0),
+      total_canjes: filas.filter(m => m.kind === 'canje').length,
+      clientes_distintos: new Set(filas.map(m => String(m.card_id))).size,
+      vendido: Math.round(vendido),
+      top: topIds.map(id => {
+        const t = nombres.get(id) ?? {};
+        return {
+          code: t.code ?? '—', nombre: t.holder_name ?? null,
+          gana: porTarjeta.get(id)?.gana ?? 0,
+          canjes: porTarjeta.get(id)?.canjes ?? 0,
+          saldo: prog.mode === 'sellos' ? (t.stamps ?? 0) : (t.points ?? 0),
+        };
+      }),
+    });
+  } catch (err: any) {
+    if (sinTabla(err?.message)) return ok(c, { programa: null });
+    return fail(c, err.message, 500);
+  }
 });
 
 // ══════════════════════════════════════════════════════════════════════════

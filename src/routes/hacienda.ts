@@ -11,6 +11,7 @@ import {
   type ExoneracionAplicable,
 } from '../services/feExoneracion.js';
 import { exoneracionDelCliente, cargosDelComprobante, mediosDePago } from '../services/feEntradas.js';
+import { acumularPorVenta } from './puntos.js';
 import { endOfDay } from '../utils/dateRange.js';
 import { sendEmail } from '../services/emailService.js';
 import { comprobanteEmailHtml, comprobanteEmailAsunto, type DatosCorreoComprobante } from '../services/comprobanteEmail.js';
@@ -4371,6 +4372,25 @@ hacienda.post('/emit-direct', async (c) => {
     }
 
     /**
+     * PUNTOS Y SELLOS, también acá.
+     *
+     * El POS electrónico crea la factura por su cuenta —no pasa por
+     * `/invoices`—, que es exactamente por lo que durante un tiempo tampoco
+     * descontaba inventario. Un cliente que compra con factura electrónica
+     * gana lo mismo que uno que compra con tiquete: si no, el programa
+     * depende de con qué comprobante se cobró, que al cliente no le importa.
+     *
+     * La venta suma UNA sola vez aunque pase por los dos caminos: lo garantiza
+     * el índice único sobre (tarjeta, factura).
+     */
+    let puntosGanados: { sumado: number; saldo: number } | null = null;
+    if (!preview && inv?.id) {
+      puntosGanados = await acumularPorVenta(tenantId, {
+        id: inv.id, total, customer_id: b.customer?.id ?? null,
+      });
+    }
+
+    /**
      * INVENTARIO. El POS electrónico vendía SIN TOCARLO.
      *
      * Esta ruta crea la factura por su cuenta —no pasa por `/invoices`—, y el
@@ -4496,6 +4516,7 @@ hacienda.post('/emit-direct', async (c) => {
           ok: true, demo: true, provider: 'demo', invoice_id: inv.id,
           invoice_number: inv.invoice_number, clave, consecutivo, tipo: tipoDoc,
           aviso: 'Comprobante de demostración: no se envió a Hacienda',
+          ...(puntosGanados ? { puntos: puntosGanados } : {}),
         });
       }
 
@@ -4553,7 +4574,7 @@ hacienda.post('/emit-direct', async (c) => {
         // Y el correo al cliente sale AL EMITIR, igual que en el POS normal (si
         // el XML todavía no está, lo toma el envío al aceptarse).
         void autoSendComprobanteToCustomer(tenantId, inv.id, { soloConXml: true }).catch(() => {});
-        return ok(c, { ok: true, provider: 'alanube', invoice_id: inv.id, invoice_number: inv.invoice_number, clave, consecutivo, alanube_doc_id: docId, alanube_status: alanubeStatus, tipo: tipoDoc });
+        return ok(c, { ok: true, provider: 'alanube', invoice_id: inv.id, invoice_number: inv.invoice_number, clave, consecutivo, alanube_doc_id: docId, alanube_status: alanubeStatus, tipo: tipoDoc, ...(puntosGanados ? { puntos: puntosGanados } : {}) });
       } catch (emitErr: any) {
         const msg = emitErr instanceof AlanubeError ? friendlyAlanubeError(emitErr.message) : (emitErr?.message ?? 'Error emitiendo con Alanube');
         await db.from('invoices').update({ fe_status: 'error', fe_error: msg }).eq('id', inv.id).eq('tenant_id', tenantId);
