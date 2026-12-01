@@ -7,6 +7,7 @@ import { sugerirCabys } from './cabys.js';
 import { planFeatureLabels } from '../services/emailService.js';
 import { armarCierre, diferenciaGuardada } from '../services/cierreArmado.js';
 import { revisarCierre, type Pista } from '../services/cierreDiagnostico.js';
+import { estadoDelModulo } from '../services/moduloEstado.js';
 
 /**
  * Las funciones de IA del sistema, hoy en MODO DEMOSTRACIÓN (ver services/ia.ts).
@@ -285,8 +286,21 @@ async function contextoDelNegocio(tenantId: string): Promise<string> {
  */
 async function preguntarAlModelo(
   tenantId: string, pregunta: string, historial: Array<{ rol: string; texto: string }>,
+  /**
+   * DESDE QUÉ PANTALLA SE PREGUNTÓ.
+   *
+   * «¿Cómo hago un descuento?» no se contesta igual en el POS que en
+   * Promociones, y quien pregunta está mirando una de las dos. Sin esto la
+   * respuesta explicaba la otra, que es la forma más rápida de que alguien
+   * deje de preguntarle al asistente.
+   */
+  pantalla?: { titulo: string; para: string } | null,
 ): Promise<string | null> {
   const contexto = await contextoDelNegocio(tenantId);
+  const donde = pantalla?.titulo
+    ? ` La persona está en la pantalla «${pantalla.titulo}»${pantalla.para ? `, que sirve para: ${pantalla.para}` : ''}.`
+      + ' Contestá pensando en esa pantalla; si lo que pregunta se hace en otra, decí en cuál.'
+    : '';
   const charla = historial.length
     ? `\n\nConversación previa:\n${historial.map(m => `${m.rol === 'asistente' ? 'Vos' : 'Usuario'}: ${m.texto}`).join('\n')}`
     : '';
@@ -299,6 +313,7 @@ async function preguntarAlModelo(
       '«¿cuánto me deben?» — esas las contesta el sistema con datos reales.',
       'Si la pregunta no tiene que ver con el negocio ni con el sistema, decilo en una línea.',
       contexto,
+      donde,
     ].join(' '),
     mensaje: `${pregunta}${charla}`,
     // Respuesta corta: se paga por lo que sale. Dos o tres oraciones entran acá.
@@ -311,6 +326,36 @@ async function preguntarAlModelo(
     cacheAmbito: tenantId,
   });
 }
+
+/**
+ * GET /modulo/:key — QUÉ HAY EN ESTA PANTALLA, DE ESTE NEGOCIO.
+ *
+ * La guía de cada módulo explica cómo se usa; esto dice cómo está el negocio
+ * que la está leyendo. A quien entra a Inventario con el catálogo vacío,
+ * «tocá el producto y poné el CAByS» no le sirve: no hay producto que tocar. Y
+ * en una demo es peor, porque el que la abre no sabe si la pantalla está vacía
+ * porque el sistema no hace nada o porque todavía no se cargó nada.
+ *
+ * Es `GET` y sin costo: se pide al abrir un panel de ayuda, y un panel de
+ * ayuda no puede gastar una consulta al modelo cada vez que se abre.
+ */
+ia.get('/modulo/:key', async (c) => {
+  try {
+    const key = String(c.req.param().key ?? '').trim();
+    if (!key) return fail(c, 'Falta el módulo', 422);
+    const { estado, probar } = await estadoDelModulo(c.get('tenantId'), key);
+    return ok(c, {
+      modulo: key,
+      estado,
+      probar,
+      /* La pantalla decide si muestra el bloque: sin hechos y sin nada que
+         probar, un título vacío es peor que no poner nada. */
+      hay: estado.length > 0 || probar.length > 0,
+      /* Si el modelo está encendido, la pantalla ofrece el campo de preguntas. */
+      preguntas: modoIA() === 'real',
+    });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
 
 /**
  * POST /preguntar  { pregunta }
@@ -336,6 +381,14 @@ ia.post('/preguntar', async (c) => {
           texto: String(m?.texto ?? '').slice(0, 500),
         })).filter((m: any) => m.texto)
       : [];
+
+    /* La pantalla desde la que se preguntó, si la mandó el panel de ayuda. */
+    const pantalla = cuerpo?.pantalla && typeof cuerpo.pantalla === 'object'
+      ? {
+          titulo: String(cuerpo.pantalla.titulo ?? '').slice(0, 80),
+          para: String(cuerpo.pantalla.para ?? '').slice(0, 240),
+        }
+      : null;
 
     const p = norm(texto);
     const { desde, hasta, etiqueta } = periodoDe(texto);
@@ -825,7 +878,7 @@ ia.post('/preguntar', async (c) => {
           sugerencias: TEMAS.slice(0, 4).map(t => t.pregunta),
         }));
       }
-      const delModelo = await preguntarAlModelo(tenantId, texto, historial);
+      const delModelo = await preguntarAlModelo(tenantId, texto, historial, pantalla);
       if (!delModelo) await devolverCredito(tenantId);
       if (delModelo) {
         return ok(c, respuesta({
