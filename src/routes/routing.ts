@@ -580,6 +580,42 @@ routing.post('/', async (c) => {
       return fail(c, 'Ese camión ya tiene una ruta abierta. Cerrá esa ruta antes de crear otra con el mismo camión.', 409);
     }
 
+    /**
+     * UN CHOFER, UNA RUTA ABIERTA.
+     *
+     * Toda la liquidación se atribuye por CHOFER: los abonos de crédito y los
+     * gastos se buscan por `user_id = driver_id`. Con el mismo chofer en dos
+     * rutas abiertas, sus abonos y sus gastos se cuentan en las dos y el
+     * dinero de los demás no aparece en ninguna.
+     *
+     * Pasó el 1-dic-2026: la ruta de Quepos se abrió con el chofer de Parrita.
+     * El cierre de Quepos salió con los ₡3.500 de Parrita, los ₡221.660 que
+     * cobró el de Quepos no entraron en ningún cierre, y los ₡3.500 se
+     * contaron dos veces. Nada avisó.
+     *
+     * Se bloquea en vez de avisar porque el resultado no es «aproximado»: es
+     * plata atribuida a quien no la recibió, y se descubre días después.
+     */
+    if (b.driver_id) {
+      const { data: otraDelChofer } = await db.from('routes')
+        .select('id, route_date, warehouse_id')
+        .eq('tenant_id', tenantId).eq('driver_id', b.driver_id).eq('status', 'open')
+        .maybeSingle();
+      if (otraDelChofer) {
+        let dondeDice = '';
+        if ((otraDelChofer as any).warehouse_id) {
+          const { data: wh } = await db.from('warehouses')
+            .select('name').eq('id', (otraDelChofer as any).warehouse_id).maybeSingle();
+          if ((wh as any)?.name) dondeDice = ` (${(wh as any).name})`;
+        }
+        return fail(c,
+          `Ese chofer ya tiene una ruta abierta del ${(otraDelChofer as any).route_date}${dondeDice}. `
+          + 'Cerrala primero, o asigná otro chofer: los abonos y los gastos se liquidan por chofer, '
+          + 'así que con dos rutas abiertas se cuentan en las dos y la plata del otro no aparece en ninguna.',
+          409);
+      }
+    }
+
     const { data: route, error } = await db.from('routes').insert({
       tenant_id: tenantId,
       warehouse_id: b.warehouse_id,
@@ -1583,6 +1619,30 @@ routing.post('/:id/close', async (c) => {
     const abonos = abonosRuta
       ? { ...abonosRuta.by_method, total: abonosRuta.total }
       : { cash: 0, card: 0, sinpe: 0, total: 0 };
+    /**
+     * ¿ESTE CHOFER TIENE OTRA RUTA EL MISMO DÍA?
+     *
+     * Si la tiene, sus abonos y sus gastos están repartidos entre las dos por
+     * la ventana de tiempo, y es muy probable que una de las dos rutas la
+     * manejara otra persona —el caso de Quepos el 1-dic—. El papel lo dice:
+     * un cierre con ₡0 de gastos puede ser «no gastó» o «la plata está en la
+     * otra ruta», y son dos cosas muy distintas para quien liquida.
+     *
+     * Las rutas nuevas ya no pueden quedar así (se bloquea al crearlas), pero
+     * las que ya existen sí, y se siguen cerrando.
+     */
+    let avisoChoferRepetido: string | null = null;
+    if (driverId) {
+      const { data: otras } = await db.from('routes')
+        .select('id, warehouse_id')
+        .eq('tenant_id', tenantId).eq('driver_id', driverId).eq('route_date', routeDate)
+        .neq('id', id);
+      if ((otras ?? []).length > 0) {
+        avisoChoferRepetido = `ATENCION: este chofer tiene ${(otras ?? []).length} ruta(s) mas del mismo dia. `
+          + 'Los abonos y los gastos pueden estar en la otra. Revisa a quien se le asigno cada ruta.';
+      }
+    }
+
     /* Los gastos, con la misma función que usa la reimpresión. */
     const gastos = await gastosDeRuta(tenantId, driverId, routeDate, windowEnd)
       .catch((e) => {
@@ -1647,6 +1707,7 @@ routing.post('/:id/close', async (c) => {
         /* Y si los gastos no se pudieron leer, el papel lo dice en vez de
            imprimir «gastos ₡0», que es una afirmación distinta. */
         gastos === null ? 'No se pudieron leer los gastos del día: el cierre va SIN ellos.' : null,
+        avisoChoferRepetido,
       ].filter(Boolean).join(' · ') || null,
     };
 
