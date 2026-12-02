@@ -79,9 +79,22 @@ mesaPublic.get('/:token', async (c) => {
     const [negocio, cfg, menu] = await Promise.all([
       db.from('tenants').select('name, status').eq('id', tenantId).maybeSingle(),
       leerConfig(tenantId),
+      /**
+       * EL MENÚ, NO EL CATÁLOGO.
+       *
+       * Un negocio puede tener publicadas las dos páginas: el menú digital
+       * (`kind = 'menu'`) y el catálogo de productos (`kind = 'catalogo'`).
+       * Esto tomaba «la editada más recientemente», así que el QR de la mesa
+       * terminaba abriendo el catálogo —una lista de productos para vender al
+       * mostrador— en vez del menú.
+       *
+       * Quien escanea un código pegado en una mesa viene a pedir comida. Se
+       * ordena por `kind` para que el menú gane, y el catálogo queda como
+       * respaldo para el negocio que solo tiene ese.
+       */
       db.from('digital_menus').select('slug, kind, published, header, config')
         .eq('tenant_id', tenantId).eq('published', true)
-        .order('updated_at', { ascending: false }).limit(1).maybeSingle(),
+        .order('updated_at', { ascending: false }).limit(10),
     ]);
 
     const t: any = (negocio as any)?.data;
@@ -92,7 +105,12 @@ mesaPublic.get('/:token', async (c) => {
       return ok(c, { atiende: false, negocio: { nombre: t.name }, mesa: { numero: mesa.numero } });
     }
 
-    const m: any = (menu as any)?.data ?? null;
+    const publicadas: any[] = ((menu as any)?.data ?? []) as any[];
+    /* El menú primero; si no hay, el catálogo. Entre dos del mismo tipo gana
+       la más reciente, que es el orden en que vinieron. */
+    const m: any = publicadas.find(x => (x.kind ?? 'menu') === 'menu')
+      ?? publicadas.find(x => x.kind === 'catalogo')
+      ?? null;
     const header: any = m?.header ?? {};
 
     /* La visita se anota sin bloquear la respuesta: si falla, el cliente igual
@@ -189,19 +207,45 @@ mesaPublic.get('/:token/cuenta', async (c) => {
     })).filter(l => l.nombre);
 
     const subtotal = Math.round(lineas.reduce((t, l) => t + l.total, 0));
-    const servicio = orden.is_delivery ? 0 : Math.round(subtotal * 0.10);
 
     const { data: gen } = await db.from('settings').select('config')
       .eq('tenant_id', tenantId).eq('type', 'general').maybeSingle();
     const g: any = (gen as any)?.config ?? {};
+
+    /**
+     * LAS MISMAS CUENTAS QUE LA CAJA. Tres cosas se habían separado:
+     *
+     *  1. El 10 % estaba clavado. Un negocio que lo apagó en Configuración
+     *     —o que cobra 8 %— le mostraba al cliente un cargo que no cobra.
+     *  2. El IVA se calculaba sobre el consumo solo. Desde que grava también
+     *     el servicio, el cliente veía ₡1.300 y en la caja le cobraban
+     *     ₡1.430: justo lo que esta pantalla existe para evitar.
+     *  3. El servicio se quitaba «si es delivery». Eso dejó de quitarlo en la
+     *     caja —se usaba para esquivar el cargo— así que acá tampoco.
+     *
+     * La fórmula vive en `modules/billing/types.ts` del frontend
+     * (`totalesDeCuenta`) y acá está repetida porque son dos proyectos. Lo que
+     * las mantiene juntas son los montos de la prueba: 10.000 de consumo con
+     * 10 % de servicio e IVA del 13 % dan 1.000, 1.430 y 12.430 en los dos
+     * lados. Si alguien cambia la regla, una de las dos pruebas se cae.
+     */
+    const svcActivo = g?.serviceChargeEnabled !== false;
+    const svcPct = Number.isFinite(Number(g?.serviceChargePct)) && Number(g?.serviceChargePct) >= 0
+      ? Number(g.serviceChargePct) / 100
+      : 0.10;
+    const servicio = svcActivo ? Math.round(subtotal * svcPct) : 0;
+
     const ivaPct = g?.taxEnabled === false ? 0 : Number(g?.taxPercentage ?? 13);
-    const iva = Math.round(subtotal * (ivaPct / 100));
+    /* La base gravada incluye el servicio. */
+    const iva = Math.round((subtotal + servicio) * (ivaPct / 100));
 
     return ok(c, {
       abierta: true,
       desde: orden.opened_at ?? null,
       lineas,
       subtotal, servicio, iva, iva_pct: ivaPct,
+      /* Para que la pantalla pueda decir «servicio 8 %» y no suponer 10. */
+      servicio_pct: svcActivo ? Math.round(svcPct * 100) : 0,
       total: subtotal + servicio + iva,
       // Para que la pantalla pueda decir «al corte de las 7:42 p. m.».
       actualizado: new Date().toISOString(),
