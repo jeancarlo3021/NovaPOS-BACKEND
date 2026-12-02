@@ -1615,7 +1615,7 @@ routing.post('/:id/close', async (c) => {
     /* El detalle de los abonos sale de `abonosDeRuta`, que es la misma que usa
        la reimpresión: si cada una lo armara por su cuenta, el papel del cierre
        y el reimpreso terminarían diciendo cosas distintas del mismo día. */
-    const abonosRuta = await abonosDeRuta(tenantId, driverId, routeDate, windowEnd);
+    const abonosRuta = await abonosDeRuta(tenantId, driverId, routeDate, windowEnd, id);
     const abonos = abonosRuta
       ? { ...abonosRuta.by_method, total: abonosRuta.total }
       : { cash: 0, card: 0, sinpe: 0, total: 0 };
@@ -1644,7 +1644,7 @@ routing.post('/:id/close', async (c) => {
     }
 
     /* Los gastos, con la misma función que usa la reimpresión. */
-    const gastos = await gastosDeRuta(tenantId, driverId, routeDate, windowEnd)
+    const gastos = await gastosDeRuta(tenantId, driverId, routeDate, windowEnd, id)
       .catch((e) => {
         /* No se callan: un cierre que dice «gastos ₡0» cuando no se pudieron
            leer es un papel que miente, y es el que se firma. */
@@ -1765,6 +1765,20 @@ export async function ventanaDeRuta(
   tenantId: string, driverId: string | null | undefined, routeDate: string,
   /** Tope extra (el instante del cierre). Se respeta si es anterior al tope del día. */
   tope?: string,
+  /**
+   * La ruta de la que estamos calculando la ventana. HAY QUE PASARLA.
+   *
+   * El cierre marca la ruta como cerrada ANTES de calcular nada (para que dos
+   * cierres simultáneos no se pisen), así que al buscar «el cierre anterior de
+   * este chofer» la propia ruta ya aparece con su `closed_at` puesto. Sin
+   * excluirla, la ventana arrancaba en el instante del cierre y terminaba en el
+   * instante del cierre: ancho cero, y el cierre salía con ₡0 de abonos y ₡0
+   * de gastos aunque el chofer hubiera cobrado toda la tarde.
+   *
+   * Pasó de verdad: la ruta de Parrita del 1-dic cerró con ₡0 cuando el chofer
+   * había registrado ₡107.340 y un gasto de ₡11.000 dos minutos antes.
+   */
+  excluirRuta?: string,
 ): Promise<{ desde: string; hasta: string }> {
   /* 00:00 CR = 06:00 UTC. Costa Rica es UTC−6 todo el año, sin horario de
      verano, así que la conversión es una resta fija y no hace falta una
@@ -1776,11 +1790,13 @@ export async function ventanaDeRuta(
   if (driverId) {
     /* El cierre anterior de ESTE chofer dentro del día. Lo que ya se liquidó en
        la ruta de la mañana no se vuelve a liquidar en la de la tarde. */
-    const { data: previas } = await db.from('routes')
+    let q = db.from('routes')
       .select('closed_at')
       .eq('tenant_id', tenantId).eq('driver_id', driverId)
       .not('closed_at', 'is', null)
-      .gte('closed_at', medianoche).lte('closed_at', finDelDia)
+      .gte('closed_at', medianoche).lte('closed_at', finDelDia);
+    if (excluirRuta) q = q.neq('id', excluirRuta);
+    const { data: previas } = await q
       .order('closed_at', { ascending: false }).limit(1);
     const ultimo = (previas ?? [])[0]?.closed_at;
     if (ultimo && new Date(ultimo).getTime() > new Date(desde).getTime()) {
@@ -1807,9 +1823,11 @@ export async function ventanaDeRuta(
 export async function gastosDeRuta(
   tenantId: string, driverId: string | null | undefined, routeDate: string,
   tope?: string,
+  /** La ruta de la que son los gastos: se excluye al buscar el cierre anterior. */
+  excluirRuta?: string,
 ): Promise<{ total: number; list: Array<{ description: string; amount: number; payment_method?: string }> }> {
   if (!driverId) return { total: 0, list: [] };
-  const { desde, hasta } = await ventanaDeRuta(tenantId, driverId, routeDate, tope);
+  const { desde, hasta } = await ventanaDeRuta(tenantId, driverId, routeDate, tope, excluirRuta);
   const { data: exps, error } = await db.from('expenses')
     .select('amount, description, payment_method, created_at')
     .eq('tenant_id', tenantId).eq('user_id', driverId)
@@ -1832,6 +1850,8 @@ export async function gastosDeRuta(
 export async function abonosDeRuta(
   tenantId: string, driverId: string | null | undefined, routeDate: string,
   hasta?: string,
+  /** La ruta de la que son los abonos: se excluye al buscar el cierre anterior. */
+  excluirRuta?: string,
 ): Promise<{
   by_method: { cash: number; card: number; sinpe: number };
   total: number;
@@ -1842,7 +1862,7 @@ export async function abonosDeRuta(
   if (!driverId) return null;
   /* La MISMA ventana que los gastos: si cada uno la calculara por su cuenta, un
      abono y un gasto de la misma hora podrían caer en cierres distintos. */
-  const { desde, hasta: fin } = await ventanaDeRuta(tenantId, driverId, routeDate, hasta);
+  const { desde, hasta: fin } = await ventanaDeRuta(tenantId, driverId, routeDate, hasta, excluirRuta);
 
   const abonos = { cash: 0, card: 0, sinpe: 0, total: 0 };
   const list: any[] = [];
@@ -1945,8 +1965,11 @@ routing.get('/:id/close-summary', async (c) => {
     const guardadoViejo = !!stored?.ar_payments && stored.ar_payments.saldadas === undefined;
     let abonosRecalculados: any = null;
     if (recalcular || guardadoViejo) {
+      /* Y acá también: la ruta ya está cerrada, así que su propio `closed_at`
+         volvería a dejar la ventana en cero al reimprimir. */
       abonosRecalculados = await abonosDeRuta(
-        tenantId, (route as any).driver_id, String((route as any).route_date ?? '')).catch(() => null);
+        tenantId, (route as any).driver_id, String((route as any).route_date ?? ''),
+        undefined, id).catch(() => null);
     }
     const abonosParaImprimir = abonosRecalculados ?? stored?.ar_payments;
 
@@ -1966,6 +1989,7 @@ routing.get('/:id/close-summary', async (c) => {
      */
     const gastosRecalculados = await gastosDeRuta(
       tenantId, (route as any).driver_id, String((route as any).route_date ?? ''),
+      undefined, id,
     ).catch(() => null);
     const gastosParaImprimir = gastosRecalculados ?? stored?.expenses;
     /* Si aparecieron gastos que el cierre original no tenía, el papel lo dice:
