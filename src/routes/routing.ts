@@ -938,6 +938,7 @@ routing.get('/:id/load-history', async (c) => {
 routing.post('/:id/sale', async (c) => {
   try {
     const tenantId = c.get('tenantId');
+    const userId   = c.get('userId');
     const { id } = c.req.param();
     const b = await c.req.json();
     const items: any[] = Array.isArray(b.items) ? b.items : [];
@@ -1022,7 +1023,19 @@ routing.post('/:id/sale', async (c) => {
         payment_method: b.payment_method ?? 'cash',
         payments: (b.payments && b.payments.length > 1) ? b.payments : null,
         customer_name: b.customer_name ?? null,
-        cashier_id: b.cashier_id ?? null,
+        /**
+         * QUIÉN REGISTRÓ LA VENTA, siempre.
+         *
+         * Estaba en nulo en TODAS las facturas de ruta —el cliente no lo
+         * mandaba y nadie lo ponía—, así que el sistema no sabía quién había
+         * vendido. Es lo que hizo invisible la mezcla de rutas del 1-dic:
+         * Mauricio vendió toda la ruta de Quepos y la ruta decía Misael, y no
+         * había un solo dato que lo contradijera.
+         *
+         * Se toma del token y no solo del cuerpo: el cuerpo lo arma el cliente
+         * y puede venir vacío, pero quien llama siempre está autenticado.
+         */
+        cashier_id: b.cashier_id ?? userId ?? null,
         cashier_name: b.cashier_name ?? null,
         document_type: b.document_type ?? 'ticket',
         issued_at: b.issued_at ?? new Date().toISOString(),
@@ -1313,6 +1326,9 @@ routing.post('/order/:orderId/deliver', async (c) => {
         payment_method: paymentMethod,
         payments: mixedPayments,
         customer_name: (order as any).customer_name ?? null,
+        /* Quién la entregó. Mismo motivo que en la autoventa. */
+        cashier_id: b.cashier_id ?? c.get('userId') ?? null,
+        cashier_name: b.cashier_name ?? null,
         document_type: b.document_type ?? 'ticket',
         issued_at: b.issued_at ?? new Date().toISOString(),
       }).select().single();
@@ -1643,6 +1659,36 @@ routing.post('/:id/close', async (c) => {
       }
     }
 
+    /**
+     * ¿LO VENDIÓ EL CHOFER ASIGNADO?
+     *
+     * Es la comprobación que faltaba, y la única que detecta una ruta mezclada
+     * sin que nadie lo sospeche: se compara quién registró las facturas contra
+     * el chofer al que está asignada la ruta. Si no coinciden, la liquidación
+     * entera está mirando a la persona equivocada —sus abonos, sus gastos— y
+     * hasta hoy nada lo decía.
+     *
+     * Solo sirve de hoy en adelante: las facturas viejas tienen el cajero en
+     * nulo, porque nunca se guardó. Las que no lo traen no cuentan como
+     * desacuerdo; «no sé quién vendió» no es «vendió otro».
+     */
+    let avisoOtroVendedor: string | null = null;
+    if (driverId) {
+      const { data: facturas } = await db.from('invoices')
+        .select('cashier_id').eq('tenant_id', tenantId).eq('route_id', id);
+      const ajenas = (facturas ?? [])
+        .filter((i: any) => i.cashier_id && String(i.cashier_id) !== String(driverId));
+      if (ajenas.length > 0) {
+        const quienes = [...new Set(ajenas.map((i: any) => String(i.cashier_id)))];
+        const { data: us } = await db.from('users')
+          .select('id, full_name, email').in('id', quienes);
+        const nombres = (us ?? []).map((u: any) => u.full_name || u.email).join(', ');
+        avisoOtroVendedor = `ATENCION: ${ajenas.length} de ${(facturas ?? []).length} facturas las registro `
+          + `${nombres || 'otro usuario'}, no el chofer asignado. `
+          + 'Si esta ruta la hizo esa persona, los abonos y los gastos del cierre son de la persona equivocada.';
+      }
+    }
+
     /* Los gastos, con la misma función que usa la reimpresión. */
     const gastos = await gastosDeRuta(tenantId, driverId, routeDate, windowEnd, id)
       .catch((e) => {
@@ -1708,6 +1754,7 @@ routing.post('/:id/close', async (c) => {
            imprimir «gastos ₡0», que es una afirmación distinta. */
         gastos === null ? 'No se pudieron leer los gastos del día: el cierre va SIN ellos.' : null,
         avisoChoferRepetido,
+        avisoOtroVendedor,
       ].filter(Boolean).join(' · ') || null,
     };
 
