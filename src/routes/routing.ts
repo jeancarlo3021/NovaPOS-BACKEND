@@ -927,14 +927,57 @@ routing.post('/:id/sale', async (c) => {
       }
     }
 
+    /**
+     * VENTA QUE YA SE SINCRONIZÓ: se devuelve la que existe.
+     *
+     * La cola offline reintenta, y un reintento después de un éxito parcial
+     * —la factura entró y la respuesta se perdió— dejaba la venta DOS veces:
+     * cobrada dos veces, el camión descontado dos veces y el cierre con plata
+     * que nadie recibió. El punto de venta ya se protegía así; la ruta no.
+     */
+    let sinColumnaOffline = false;
+    if (b.offline_id) {
+      const { data: yaEsta, error: eBusca } = await db.from('invoices')
+        .select('*, invoice_items(*)')
+        .eq('tenant_id', tenantId).eq('offline_id', String(b.offline_id))
+        .maybeSingle();
+      /* Migración 103 sin correr: se vende igual —vender importa más— pero sin
+         la protección, y queda dicho para que se note. */
+      if (eBusca && /offline_id/i.test(eBusca.message ?? '')) {
+        sinColumnaOffline = true;
+        console.warn('[ruta] falta la migración 103: sin protección contra ventas duplicadas');
+      } else if (yaEsta) {
+        return ok(c, { invoice_number: (yaEsta as any).invoice_number, already_synced: true });
+      }
+    }
+
     // Crear factura (route_id, sin caja chica) con consecutivo único.
     let inv: any = null, invErr: any = null;
     let finalNumber = await nextInvoiceNumber(tenantId);
+    /**
+     * EL NÚMERO DEL PAPEL QUE SE LLEVÓ EL CLIENTE.
+     *
+     * Una venta de ruta sin conexión imprime su tiquete en el momento. Si al
+     * sincronizar el servidor le pone otro número, ese papel no se corresponde
+     * con nada: no se puede buscar la factura por el número que el cliente
+     * tiene en la mano. Si el número que trae está libre, se conserva.
+     *
+     * Solo cuando viene de una venta offline (`offline_id`): en una venta en
+     * línea el servidor manda, para que nadie elija el número de su factura
+     * desde afuera.
+     */
+    const propuesto = String(b.invoice_number ?? '').replace(/\D/g, '');
+    if (b.offline_id && propuesto) {
+      const { data: tomado } = await db.from('invoices')
+        .select('id').eq('tenant_id', tenantId).eq('invoice_number', propuesto).maybeSingle();
+      if (!tomado) finalNumber = propuesto;
+    }
     for (let attempt = 0; attempt < 8; attempt++) {
       const res = await db.from('invoices').insert({
         tenant_id: tenantId,
         cash_session_id: null,
         route_id: id,
+        ...(b.offline_id && !sinColumnaOffline ? { offline_id: String(b.offline_id) } : {}),
         invoice_number: finalNumber,
         subtotal: b.subtotal ?? 0,
         discount_amount: b.discount_amount ?? 0,
@@ -956,19 +999,47 @@ routing.post('/:id/sale', async (c) => {
     }
     if (!inv) throw new Error(invErr?.message ?? 'No se pudo crear la factura');
 
-    await db.from('invoice_items').insert(items.map((it: any) => ({
+    /**
+     * LAS LÍNEAS, con su error revisado.
+     *
+     * `supabase-js` no lanza: devuelve el error adentro. Sin revisarlo, una
+     * factura podía quedar SIN líneas y nadie se enteraba —y una factura sin
+     * líneas rompe el cierre, porque el sobrante se calcula con lo vendido—.
+     */
+    const { error: eLineas } = await db.from('invoice_items').insert(items.map((it: any) => ({
       invoice_id: inv.id, product_id: it.product_id, quantity: it.quantity,
       unit_price: it.unit_price, discount_percent: it.discount_percent ?? 0,
       discount_amount: it.discount_amount ?? 0, subtotal: it.subtotal,
     })));
+    if (eLineas) {
+      /* La factura ya existe, así que no se deshace nada: se borra la factura
+         vacía, que es peor que no tenerla —aparece en los reportes con su
+         total y sin decir qué se vendió—. */
+      await db.from('invoices').delete().eq('id', inv.id).eq('tenant_id', tenantId);
+      throw new Error(`No se pudieron guardar las líneas de la venta: ${eLineas.message}`);
+    }
 
-    // Descontar del stock del CAMIÓN (no del global).
+    /**
+     * DESCONTAR DEL CAMIÓN (no del global: el global ya bajó al cargar).
+     *
+     * Cada baja se revisa. Antes el error se descartaba: ese producto se
+     * quedaba en el camión como si no se hubiera vendido, el cierre lo
+     * contaba como sobrante y lo devolvía al inventario del sistema —mercadería
+     * que ya se había vendido volvía a aparecer como disponible—.
+     */
+    const noDescontados: string[] = [];
     for (const it of items) {
       const cur = stockMap.get(it.product_id) ?? 0;
-      await db.from('warehouse_stock').upsert(
+      const { error } = await db.from('warehouse_stock').upsert(
         { warehouse_id: truckId, product_id: it.product_id, quantity: cur - Number(it.quantity) },
         { onConflict: 'warehouse_id,product_id' });
+      if (error) noDescontados.push(`${nameMap.get(it.product_id) ?? it.product_id}: ${error.message}`);
     }
+    const avisoStock = noDescontados.length > 0
+      ? `La venta se registró, pero NO se descontó del camión: ${noDescontados.slice(0, 3).join(' · ')}. `
+        + 'Ajustá la carga antes de cerrar la ruta.'
+      : null;
+    if (avisoStock) console.error('[ruta venta] STOCK NO DESCONTADO:', noDescontados.join(' · '));
 
     if (b.stop_id) await db.from('route_stops').update({ status: 'visited' }).eq('id', b.stop_id).eq('tenant_id', tenantId);
 
@@ -994,7 +1065,13 @@ routing.post('/:id/sale', async (c) => {
       }
     }
 
-    return ok(c, avisoCxC ? { ...(inv as any), aviso_cxc: avisoCxC } : inv, 201);
+    return ok(c, (avisoCxC || avisoStock)
+      ? {
+          ...(inv as any),
+          ...(avisoCxC ? { aviso_cxc: avisoCxC } : {}),
+          ...(avisoStock ? { stock_warning: avisoStock } : {}),
+        }
+      : inv, 201);
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 

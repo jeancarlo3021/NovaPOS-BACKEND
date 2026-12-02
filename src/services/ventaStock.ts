@@ -42,19 +42,39 @@ export async function descontarStock(lineas: Array<{ id: string; qty: number }>)
   const ids = [...porProducto.keys()];
   if (ids.length === 0) return;
 
-  const { data: prods } = await db.from('products')
+  const { data: prods, error: eLeer } = await db.from('products')
     .select('id, stock_quantity, tracks_stock').in('id', ids);
+  /**
+   * SI LA LECTURA FALLA, NO SE DESCUENTA NADA — y había que decirlo.
+   *
+   * `supabase-js` no lanza: devuelve el error adentro. Sin revisarlo, `prods`
+   * llegaba `null`, la lista de pendientes quedaba vacía y la función terminaba
+   * «bien» sin haber movido una sola existencia. La factura quedaba hecha y el
+   * inventario intacto, sin un solo renglón en ninguna parte que lo dijera.
+   */
+  if (eLeer) throw new Error(`No se pudieron leer los productos para descontar: ${eLeer.message}`);
 
   const pendientes = (prods ?? []).filter((p: any) => p.tracks_stock !== false);
   const ahora = new Date().toISOString();
+  /** Los que no se pudieron bajar. Se juntan y se reportan todos juntos. */
+  const fallidos: string[] = [];
 
   const CONCURRENCIA = 6;
   for (let i = 0; i < pendientes.length; i += CONCURRENCIA) {
-    await Promise.all(pendientes.slice(i, i + CONCURRENCIA).map((p: any) =>
-      db.from('products').update({
+    await Promise.all(pendientes.slice(i, i + CONCURRENCIA).map(async (p: any) => {
+      const { error } = await db.from('products').update({
         stock_quantity: Math.max(0, Number(p.stock_quantity ?? 0) - (porProducto.get(String(p.id)) ?? 0)),
         updated_at: ahora,
-      }).eq('id', p.id)));
+      }).eq('id', p.id);
+      /* Cada baja que falla se anota con su producto. Antes el error se
+         descartaba: ese producto se quedaba sin descontar y nadie se enteraba
+         —ni el cajero, ni el registro del servidor—. */
+      if (error) fallidos.push(`${p.id}: ${error.message}`);
+    }));
+  }
+
+  if (fallidos.length > 0) {
+    throw new Error(`No se pudo descontar ${fallidos.length} producto(s): ${fallidos.slice(0, 3).join(' · ')}`);
   }
 }
 
@@ -65,6 +85,16 @@ export interface ResultadoDescuento {
   kitProductIds: Set<string>;
   /** Costo por producto que dejó el cálculo de recetas (para congelarlo). */
   costByProduct: Map<string, number>;
+  /**
+   * Lo que NO se pudo descontar, en palabras, o `null` si todo salió bien.
+   *
+   * Sube hasta la respuesta del cobro. Antes estos fallos se descartaban y el
+   * resultado era el que el usuario reportó: «la factura aparece pero el
+   * inventario no se descontó», sin un aviso ni un renglón en ninguna parte.
+   * La venta no se puede deshacer —el cliente ya pagó— pero callarlo deja el
+   * inventario mintiendo y a nadie enterado.
+   */
+  aviso: string | null;
 }
 
 /**
@@ -119,13 +149,26 @@ export async function descontarVenta(
   } catch (e: any) { console.warn('[venta] no se pudieron descontar los componentes del kit:', e?.message); }
 
   // 3) El resto. Los de stock infinito (`tracks_stock === false`) no se tocan.
-  await descontarStock(items
-    .filter(item => item.product_id
-      && !kitProductIds.has(String(item.product_id))
-      && !recipeProductIds.has(String(item.product_id)))
-    .map(item => ({ id: String(item.product_id), qty: Number(item.quantity) })));
+  let aviso: string | null = null;
+  try {
+    await descontarStock(items
+      .filter(item => item.product_id
+        && !kitProductIds.has(String(item.product_id))
+        && !recipeProductIds.has(String(item.product_id)))
+      .map(item => ({ id: String(item.product_id), qty: Number(item.quantity) })));
+  } catch (e: any) {
+    /**
+     * NO se tumba la venta: la factura ya existe y el cliente ya pagó.
+     *
+     * Pero tampoco se calla. El aviso viaja con la respuesta para que la caja
+     * lo diga, igual que cuando no se puede crear la cuenta por cobrar.
+     */
+    console.error('[venta] INVENTARIO NO DESCONTADO:', e?.message);
+    aviso = `La venta se registró, pero el inventario NO se descontó: ${e?.message ?? 'error'}. `
+      + 'Ajustá las existencias a mano en Inventario.';
+  }
 
-  return { recipeProductIds, kitProductIds, costByProduct };
+  return { recipeProductIds, kitProductIds, costByProduct, aviso };
 }
 
 export interface ResultadoDevolucion {

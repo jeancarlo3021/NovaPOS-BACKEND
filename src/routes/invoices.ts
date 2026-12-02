@@ -467,7 +467,7 @@ invoices.post('/', async (c) => {
      * por otro camino y tiene que descontar EXACTAMENTE igual. Cuando estaba
      * acá adentro, facturar electrónicamente no movía una sola existencia.
      */
-    const { recipeProductIds: _recetas, costByProduct } =
+    const { recipeProductIds: _recetas, costByProduct, aviso: avisoStock } =
       await descontarVenta(tenantId, inv.id, items as any[]);
     void _recetas;
 
@@ -519,11 +519,15 @@ invoices.post('/', async (c) => {
     /* Los puntos van en la respuesta para que la caja pueda decirlo al cobrar:
        «+1 sello, le faltan 3». Dicho después, cuando el cliente ya se fue, no
        sirve de nada. */
-    return ok(c, (sessionWarning || cxcWarning || puntosGanados)
+    return ok(c, (sessionWarning || cxcWarning || avisoStock || puntosGanados)
       ? {
           ...(inv as any),
           ...(sessionWarning ? { session_warning: sessionWarning } : {}),
           ...(cxcWarning ? { cxc_warning: cxcWarning } : {}),
+          /* El inventario que no bajó. Va en la respuesta del cobro porque es
+             el único momento en que alguien lo puede arreglar sabiendo qué
+             venta fue. */
+          ...(avisoStock ? { stock_warning: avisoStock } : {}),
           ...(puntosGanados ? { puntos: puntosGanados } : {}),
         }
       : inv, 201);
