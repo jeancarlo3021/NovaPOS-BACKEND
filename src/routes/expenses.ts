@@ -239,11 +239,28 @@ expenses.post('/', async (c) => {
       row.created_at = clientCreatedAt;
     }
 
-    const { data, error } = await db
-      .from('expenses')
-      .insert(row)
-      .select()
-      .single();
+    /**
+     * LA RUTA EN LA QUE SE GASTÓ, si el que lo anota anda en una.
+     *
+     * Sin esto el cierre tenía que deducirlo por «chofer + ventana de hora», y
+     * un gasto anotado después de cerrar no entraba en ningún cierre: pasó con
+     * ₡26.200 de combustible el 30-nov. Con la ruta puesta, el cierre lo
+     * encuentra siempre, se anote cuando se anote.
+     */
+    try {
+      const { rutaAbiertaDe } = await import('../services/rutaDelUsuario.js');
+      const rid = await rutaAbiertaDe(tenantId, c.get('userId'));
+      if (rid) row.route_id = rid;
+    } catch { /* sin ruta el gasto se registra igual */ }
+
+    let res = await db.from('expenses').insert(row).select().single();
+    /* Migración 164 sin correr: se registra igual sin el vínculo. Perder el
+       gasto por una columna que falta sería mucho peor. */
+    if (res.error && /route_id/.test(res.error.message ?? '')) {
+      const { route_id: _r, ...sinRuta } = row;
+      res = await db.from('expenses').insert(sinRuta).select().single();
+    }
+    const { data, error } = res;
 
     if (error) throw new Error(error.message);
     return ok(c, data, 201);

@@ -705,7 +705,28 @@ accountsReceivable.post('/:id/pay', async (c) => {
     }
     if (batch_id) payment.batch_id = batch_id;
 
+    /**
+     * LA RUTA EN LA QUE SE COBRÓ, si el que cobra anda en una.
+     *
+     * Es lo que le permite al cierre saber qué abonos son suyos en vez de
+     * adivinarlo por «chofer + ventana de hora», que es la raíz de todos los
+     * descuadres de la liquidación. Igual que `cash_session_id`: el vínculo se
+     * guarda cuando se sabe.
+     */
+    try {
+      const { rutaAbiertaDe } = await import('../services/rutaDelUsuario.js');
+      const rid = await rutaAbiertaDe(tenantId, c.get('userId'));
+      if (rid) payment.route_id = rid;
+    } catch { /* sin ruta el abono se registra igual */ }
+
     let ins = await db.from('accounts_receivable_payments').insert(payment);
+    /* La columna `route_id` es de la migración 164: si no corrió, el abono se
+       registra igual sin el vínculo y el cierre vuelve a la ventana. Perder el
+       vínculo es molesto; perder el abono sería un descuadre de plata. */
+    if (ins.error && /route_id/.test(ins.error.message ?? '')) {
+      const { route_id: _r, ...sinRuta } = payment;
+      ins = await db.from('accounts_receivable_payments').insert(sinRuta);
+    }
     // La columna `batch_id` es de la migración 89: si no corrió, el abono se
     // registra igual sin agrupar. Perder el vínculo del pago masivo es molesto;
     // perder el abono sería un descuadre de plata.

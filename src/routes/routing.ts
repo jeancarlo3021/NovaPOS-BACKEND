@@ -1631,6 +1631,8 @@ routing.post('/:id/close', async (c) => {
     /* El detalle de los abonos sale de `abonosDeRuta`, que es la misma que usa
        la reimpresión: si cada una lo armara por su cuenta, el papel del cierre
        y el reimpreso terminarían diciendo cosas distintas del mismo día. */
+    /* El id de la ruta: con él los abonos se buscan por SU RUTA y la ventana
+       queda solo para los viejos. */
     const abonosRuta = await abonosDeRuta(tenantId, driverId, routeDate, windowEnd, id);
     const abonos = abonosRuta
       ? { ...abonosRuta.by_method, total: abonosRuta.total }
@@ -1755,6 +1757,18 @@ routing.post('/:id/close', async (c) => {
         gastos === null ? 'No se pudieron leer los gastos del día: el cierre va SIN ellos.' : null,
         avisoChoferRepetido,
         avisoOtroVendedor,
+        /**
+         * Que el número salió de una DEDUCCIÓN, dicho.
+         *
+         * Con la ruta marcada en el abono y en el gasto, el cierre los
+         * encuentra exactos. Lo que viene de la ventana por chofer y hora es
+         * una deducción, y una deducción y un dato exacto no valen lo mismo
+         * cuando se le cuadra la plata a una persona. Son las filas de antes
+         * de la migración 164, así que esto se va apagando solo.
+         */
+        (abonosRuta?.porVentana || gastos?.porVentana)
+          ? 'Parte de los abonos/gastos se encontro por hora y chofer (registros anteriores): revisalos.'
+          : null,
       ].filter(Boolean).join(' · ') || null,
     };
 
@@ -1870,66 +1884,164 @@ export async function ventanaDeRuta(
 export async function gastosDeRuta(
   tenantId: string, driverId: string | null | undefined, routeDate: string,
   tope?: string,
-  /** La ruta de la que son los gastos: se excluye al buscar el cierre anterior. */
-  excluirRuta?: string,
-): Promise<{ total: number; list: Array<{ description: string; amount: number; payment_method?: string }> }> {
-  if (!driverId) return { total: 0, list: [] };
-  const { desde, hasta } = await ventanaDeRuta(tenantId, driverId, routeDate, tope, excluirRuta);
-  const { data: exps, error } = await db.from('expenses')
-    .select('amount, description, payment_method, created_at')
-    .eq('tenant_id', tenantId).eq('user_id', driverId)
-    .gte('created_at', desde).lte('created_at', hasta)
-    .order('created_at', { ascending: true });
-  /* Un error de lectura NO se convierte en «no hubo gastos»: devolver cero
-     sería afirmar algo que no se sabe, y es la plata del chofer. */
-  if (error) throw new Error(`No se pudieron leer los gastos: ${error.message}`);
-  const list = (exps ?? []).map((g: any) => ({
+  /** La ruta de la que son los gastos. Es lo que de verdad los identifica. */
+  routeId?: string,
+): Promise<{
+  total: number;
+  list: Array<{ description: string; amount: number; payment_method?: string }>;
+  /** `true` = alguno se encontró ADIVINANDO por chofer y hora, no por su ruta. */
+  porVentana: boolean;
+}> {
+  /**
+   * PRIMERO LOS QUE DICEN SU RUTA.
+   *
+   * Desde la migración 164 el gasto se marca con su ruta al registrarlo. Esos
+   * son exactos: no importa a quién esté asignada la ruta, ni cuántas rutas
+   * tenga el chofer ese día, ni si el gasto se anotó después de cerrar.
+   */
+  const list: Array<{ description: string; amount: number; payment_method?: string }> = [];
+  const vistos = new Set<string>();
+  let porVentana = false;
+  let hayColumnaRuta = true;
+
+  const mapear = (g: any) => ({
     description: g.description ?? 'Gasto',
     amount: Number(g.amount ?? 0),
     payment_method: g.payment_method ?? undefined,
-  }));
+  });
+
+  if (routeId) {
+    const { data, error } = await db.from('expenses')
+      .select('id, amount, description, payment_method')
+      .eq('tenant_id', tenantId).eq('route_id', routeId)
+      .order('created_at', { ascending: true });
+    if (error && /route_id/.test(error.message ?? '')) {
+      /* Migración 164 sin correr: se cae a la ventana, como antes. */
+      hayColumnaRuta = false;
+    } else if (error) {
+      throw new Error(`No se pudieron leer los gastos de la ruta: ${error.message}`);
+    } else {
+      for (const g of data ?? []) { vistos.add(String(g.id)); list.push(mapear(g)); }
+    }
+  }
+
+  /**
+   * DESPUÉS, LA VENTANA — pero solo para los que NO traen ruta.
+   *
+   * Son los gastos de antes de la migración, y los de un negocio que todavía
+   * no la corrió. Se siguen trayendo para no perderlos, y se marca que el dato
+   * salió de una deducción: el papel lo dice, porque un número deducido y uno
+   * exacto no valen lo mismo cuando se le cuadra la plata a una persona.
+   */
+  if (driverId) {
+    const { desde, hasta } = await ventanaDeRuta(tenantId, driverId, routeDate, tope, routeId);
+    let q = db.from('expenses')
+      .select('id, amount, description, payment_method')
+      .eq('tenant_id', tenantId).eq('user_id', driverId)
+      .gte('created_at', desde).lte('created_at', hasta);
+    if (hayColumnaRuta) q = q.is('route_id', null);
+    const { data, error } = await q.order('created_at', { ascending: true });
+    /* Un error de lectura NO se convierte en «no hubo gastos»: devolver cero
+       sería afirmar algo que no se sabe, y es la plata del chofer. */
+    if (error) throw new Error(`No se pudieron leer los gastos: ${error.message}`);
+    for (const g of data ?? []) {
+      if (vistos.has(String(g.id))) continue;
+      porVentana = true;
+      list.push(mapear(g));
+    }
+  }
+
   return {
     total: Math.round(list.reduce((s, g) => s + g.amount, 0) * 100) / 100,
     list,
+    porVentana,
   };
 }
 
 export async function abonosDeRuta(
   tenantId: string, driverId: string | null | undefined, routeDate: string,
   hasta?: string,
-  /** La ruta de la que son los abonos: se excluye al buscar el cierre anterior. */
-  excluirRuta?: string,
+  /**
+   * La ruta de la que son los abonos.
+   *
+   * Hace dos cosas: busca los abonos que la traen marcada (exactos) y excluye
+   * esta ruta al calcular la ventana, para que su propio cierre no la deje en
+   * ancho cero.
+   */
+  routeId?: string,
 ): Promise<{
   by_method: { cash: number; card: number; sinpe: number };
   total: number;
   list: Array<{ customer: string; amount: number; method: string; invoice: string | null; saldada: boolean; saldo: number }>;
   saldadas: Array<{ customer: string; invoice: string | null; total: number }>;
   saldadas_count: number;
+  porVentana: boolean;
 } | null> {
-  if (!driverId) return null;
-  /* La MISMA ventana que los gastos: si cada uno la calculara por su cuenta, un
-     abono y un gasto de la misma hora podrían caer en cierres distintos. */
-  const { desde, hasta: fin } = await ventanaDeRuta(tenantId, driverId, routeDate, hasta, excluirRuta);
+  /**
+   * PRIMERO LOS QUE DICEN SU RUTA, igual que los gastos.
+   *
+   * Desde la migración 164 el abono se marca con su ruta al cobrarlo. Esos son
+   * exactos; los viejos se siguen buscando por la ventana del chofer y queda
+   * dicho que el número salió de una deducción.
+   */
+  const { desde, hasta: fin } = await ventanaDeRuta(tenantId, driverId, routeDate, hasta, routeId);
+  let hayColumnaRuta = true;
+  let porVentana = false;
+  const vistos = new Set<string>();
 
   const abonos = { cash: 0, card: 0, sinpe: 0, total: 0 };
   const list: any[] = [];
   const saldadas: any[] = [];
 
   const cuenta = 'receivable:accounts_receivable(id, customer_name, invoice_number, status, total_amount, paid_amount)';
-  let res: any = await db.from('accounts_receivable_payments')
-    .select(`amount, method, voided_at, ${cuenta}`)
-    .eq('tenant_id', tenantId).eq('user_id', driverId)
-    .gte('created_at', desde).lte('created_at', fin);
-  if (res.error && /voided_at|column/.test(res.error.message ?? '')) {   // migración 63 sin correr
-    res = await db.from('accounts_receivable_payments')
-      .select(`amount, method, ${cuenta}`)
-      .eq('tenant_id', tenantId).eq('user_id', driverId)
-      .gte('created_at', desde).lte('created_at', fin);
+
+  /** Una lectura, con respaldo si falta la columna `voided_at` (migración 63). */
+  const leer = async (porRuta: boolean): Promise<any> => {
+    const campos = (conVoided: boolean) =>
+      `id, amount, method, ${conVoided ? 'voided_at, ' : ''}${cuenta}`;
+    const armar = (conVoided: boolean) => {
+      let q = db.from('accounts_receivable_payments')
+        .select(campos(conVoided))
+        .eq('tenant_id', tenantId);
+      if (porRuta) return q.eq('route_id', routeId!);
+      q = q.eq('user_id', driverId!).gte('created_at', desde).lte('created_at', fin);
+      /* Los que ya traen ruta NO se vuelven a traer por la ventana: saldrían
+         dos veces y el total del cierre quedaría al doble. */
+      if (hayColumnaRuta) q = q.is('route_id', null);
+      return q;
+    };
+    let r: any = await armar(true);
+    if (r.error && /voided_at/.test(r.error.message ?? '')) r = await armar(false);
+    return r;
+  };
+
+  const filas: any[] = [];
+
+  /* 1) Los abonos que DICEN ser de esta ruta. Exactos. */
+  if (routeId) {
+    const r = await leer(true);
+    if (r.error && /route_id/.test(r.error.message ?? '')) {
+      hayColumnaRuta = false;   // migración 164 sin correr
+    } else if (r.error) {
+      return null;
+    } else {
+      for (const p of (r.data ?? []) as any[]) { vistos.add(String(p.id)); filas.push(p); }
+    }
   }
-  if (res.error) return null;
+
+  /* 2) Los viejos, por la ventana del chofer. Deducidos, y se dice. */
+  if (driverId) {
+    const r = await leer(false);
+    if (r.error) return null;
+    for (const p of (r.data ?? []) as any[]) {
+      if (vistos.has(String(p.id))) continue;
+      porVentana = true;
+      filas.push(p);
+    }
+  }
 
   const yaSaldada = new Set<string>();
-  for (const p of (res.data ?? []) as any[]) {
+  for (const p of filas) {
     if (p.voided_at) continue;   // los abonos ANULADOS no cuentan en el cierre
     const m = (p.method ?? 'cash') as 'cash' | 'card' | 'sinpe';
     const amt = Number(p.amount ?? 0);
@@ -1966,6 +2078,8 @@ export async function abonosDeRuta(
   return {
     by_method: { cash: abonos.cash, card: abonos.card, sinpe: abonos.sinpe },
     total: abonos.total, list, saldadas, saldadas_count: saldadas.length,
+    /** `true` = alguno se encontró ADIVINANDO por chofer y hora. */
+    porVentana,
   };
 }
 
