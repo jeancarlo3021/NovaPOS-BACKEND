@@ -41,7 +41,10 @@ const CreateSchema = z.object({
   bipper: z.string().max(20).optional().nullable(),
   waiter: z.string().max(80).optional().nullable(),
   round: z.number().int().positive().optional().nullable(),
-  service_mode: z.enum(['aca', 'llevar', 'mesa']).optional().nullable(),
+  /* `delivery` aparte de `llevar`: en la cocina es otro trabajo —lo que sale
+     en moto se empaca para que aguante el viaje— y la pantalla lo muestra
+     distinto. Sin esto la comanda de un delivery se rechazaba con un 422. */
+  service_mode: z.enum(['aca', 'llevar', 'mesa', 'delivery']).optional().nullable(),
   items: z.array(ItemSchema).min(1, 'Una comanda sin platos no es una comanda'),
   source: z.string().max(20).optional().nullable(),
 });
