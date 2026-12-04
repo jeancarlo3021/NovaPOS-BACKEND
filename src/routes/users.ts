@@ -50,6 +50,19 @@ const ResetPasswordSchema = z.object({
 });
 
 // GET / — list users for the tenant
+/**
+ * QUIÉN PUEDE TOCAR A OTRO USUARIO.
+ *
+ * Borrar a alguien, cambiarle la contraseña y ponerle el PIN estaban sin
+ * comprobar el rol de quien lo pide: con el token de un cajero —el que tiene
+ * cualquiera que use la caja— se le podía poner PIN al dueño, y ese PIN es el
+ * que autoriza anular ventas, descuentos por encima del tope y corregir un
+ * cierre. La comprobación tiene que estar acá: la de la pantalla se salta con
+ * las herramientas del navegador.
+ */
+const MANDA = ['owner', 'admin', 'gerente'];
+const noManda = (c: any) => !MANDA.includes(String(c.get('role') ?? ''));
+
 users.get('/', async (c) => {
   try {
     const tenantId = c.get('tenantId');
@@ -206,6 +219,7 @@ users.post('/', async (c) => {
 // DELETE /:id — delete user
 users.delete('/:id', async (c) => {
   try {
+    if (noManda(c)) return fail(c, 'Solo el dueño, un admin o un gerente puede borrar usuarios', 403);
     const tenantId = c.get('tenantId');
     const { id } = c.req.param();
     const selfId = c.get('userId');
@@ -215,12 +229,18 @@ users.delete('/:id', async (c) => {
     // Verify user belongs to tenant
     const { data: user } = await db
       .from('users')
-      .select('id')
+      .select('id, role')
       .eq('id', id)
       .eq('tenant_id', tenantId)
       .maybeSingle();
 
     if (!user) return fail(c, 'Usuario no encontrado', 404);
+    /* Al dueño no. Un negocio sin dueño no tiene a quién pedirle permiso para
+       anular una venta ni para corregir un cierre, y el rol no se puede
+       devolver desde esta pantalla. */
+    if ((user as any).role === 'owner') {
+      return fail(c, 'El propietario no se puede borrar', 409);
+    }
 
     // Delete from auth
     const { error: authError } = await db.auth.admin.deleteUser(id);
@@ -259,6 +279,15 @@ users.put('/:id', async (c) => {
   try {
     const tenantId = c.get('tenantId');
     const { id } = c.req.param();
+    /* A OTRO, solo quien manda. A UNO MISMO, cualquiera: por acá pasa el alias
+       del ticket que cada quien se pone en «Mi cuenta», y cerrarlo del todo
+       dejaría a un cajero sin poder cambiarse su propio nombre en el papel.
+       Lo que no se puede en ningún caso es ascenderse: el rol se filtra abajo. */
+    const yo = String(c.get('userId') ?? '');
+    const sobreMi = id === yo;
+    if (!sobreMi && noManda(c)) {
+      return fail(c, 'Solo el dueño, un admin o un gerente puede editar a otro usuario', 403);
+    }
     const body = await c.req.json();
     const parsed = UpdateUserSchema.safeParse(body);
     if (!parsed.success) return fail(c, parsed.error.message, 422);
@@ -266,7 +295,7 @@ users.put('/:id', async (c) => {
     // Verify user belongs to tenant
     const { data: user } = await db
       .from('users')
-      .select('id')
+      .select('id, role')
       .eq('id', id)
       .eq('tenant_id', tenantId)
       .maybeSingle();
@@ -275,7 +304,20 @@ users.put('/:id', async (c) => {
 
     const updateData: Record<string, any> = {};
     if (parsed.data.full_name !== undefined) updateData.full_name = parsed.data.full_name;
-    if (parsed.data.role !== undefined) updateData.role = parsed.data.role;
+    /* AL DUEÑO SE LE EDITA TODO MENOS EL ROL. La pantalla ya lo bloquea, pero
+       un `role: 'cajero'` mandado a mano dejaría el negocio sin nadie que
+       autorice anulaciones ni correcciones de cierre, y desde esa misma
+       pantalla no hay forma de devolverle el rol: «owner» no se ofrece. */
+    const esDueno = (user as any).role === 'owner';
+    if (parsed.data.role !== undefined && esDueno && parsed.data.role !== 'owner') {
+      return fail(c, 'Al propietario no se le puede cambiar el rol', 409);
+    }
+    /* El rol lo cambia quien manda, y nunca el propio: ascenderse a uno mismo
+       es la forma más corta de saltarse todos los permisos. */
+    if (parsed.data.role !== undefined && !esDueno && !noManda(c)
+        && (!sobreMi || parsed.data.role === (user as any).role)) {
+      updateData.role = parsed.data.role;
+    }
     if (parsed.data.phone !== undefined) updateData.phone = parsed.data.phone;
     if (parsed.data.zone !== undefined) updateData.zone = parsed.data.zone;
     if (parsed.data.ticket_alias !== undefined) updateData.ticket_alias = parsed.data.ticket_alias || null;
@@ -301,6 +343,7 @@ users.put('/:id', async (c) => {
 // PATCH /:id/password — reset user password (admin resets another user's password)
 users.patch('/:id/password', async (c) => {
   try {
+    if (noManda(c)) return fail(c, 'Solo el dueño, un admin o un gerente puede cambiar contraseñas', 403);
     const tenantId = c.get('tenantId');
     const { id } = c.req.param();
     const body = await c.req.json();
@@ -721,6 +764,7 @@ users.post('/pin-login', async (c) => {
 // PATCH /:id/pin — setear o cambiar el PIN de un usuario (solo owner/admin)
 users.patch('/:id/pin', async (c) => {
   try {
+    if (noManda(c)) return fail(c, 'Solo el dueño, un admin o un gerente puede poner el PIN', 403);
     const tenantId = c.get('tenantId');
     const { id } = c.req.param();
     const { pin } = await c.req.json();
