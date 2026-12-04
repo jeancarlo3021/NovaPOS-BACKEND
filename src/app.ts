@@ -16,6 +16,7 @@ import invoices        from './routes/invoices.js';
 import expenses        from './routes/expenses.js';
 import promotions      from './routes/promotions.js';
 import cashSessions    from './routes/cashSessions.js';
+import cashCloseEdits  from './routes/cashCloseEdits.js';
 import accountsPayable from './routes/accountsPayable.js';
 import accountsReceivable from './routes/accountsReceivable.js';
 import reports         from './routes/reports.js';
@@ -209,6 +210,10 @@ api.route('/invoices',         invoices);
 api.route('/expenses',         expenses);
 api.route('/promotions',       promotions);
 api.route('/cash-sessions',    cashSessions);
+/* Corregir un cierre ya hecho, con permiso del admin. Va en su propia ruta y
+   no dentro de `cash-sessions` porque ahí `/:id/...` ya está tomado y un
+   `/:id/solicitar` nuevo entraría en conflicto con los handlers existentes. */
+api.route('/cierres',          cashCloseEdits);
 api.route('/accounts-payable', accountsPayable);
 api.route('/accounts-receivable', accountsReceivable);
 api.route('/reports',          reports);
