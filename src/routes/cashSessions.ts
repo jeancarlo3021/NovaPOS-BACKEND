@@ -262,10 +262,28 @@ cashSessions.get('/:id/invoices', async (c) => {
       return ok(c, { invoices: ligadas, source: 'session', session_id: id });
     }
 
-    // Sin facturas ligadas: se busca por ventana de tiempo. Se excluye lo que ya
-    // pertenece a OTRA caja, para no contar dos veces la misma venta.
+    /* Sin facturas ligadas: se busca por ventana de tiempo. Se excluye lo que ya
+       pertenece a OTRA caja, para no contar dos veces la misma venta.
+
+       Y LA VENTANA SE RECORTA al turno siguiente del MISMO cajero. Un cajero
+       que cierra y vuelve a abrir —o que dejó una caja abierta por error— tiene
+       dos ventanas encimadas; una factura que quedó sin amarrar (venta offline,
+       o anterior al vínculo) caía en las dos y se contaba dos veces, una en
+       cada cierre. La venta es del turno que estaba abierto cuando se hizo: el
+       de la apertura más reciente antes de la factura. */
     const desde = (sess as any).opening_date;
-    const hasta = (sess as any).closing_date ?? new Date().toISOString();
+    let hasta = (sess as any).closing_date ?? new Date().toISOString();
+    const dueno = (sess as any).user_id;
+    if (dueno) {
+      const { data: siguientes } = await db.from('cash_sessions')
+        .select('id, opening_date')
+        .eq('tenant_id', tenantId).eq('user_id', dueno)
+        .neq('id', id)
+        .gt('opening_date', desde)
+        .order('opening_date').limit(1);
+      const corte = (siguientes ?? [])[0]?.opening_date;
+      if (corte && String(corte) < String(hasta)) hasta = String(corte);
+    }
     let q = db.from('invoices').select('*')
       .eq('tenant_id', tenantId)
       .gte('issued_at', desde).lte('issued_at', hasta)
@@ -419,6 +437,23 @@ cashSessions.post('/:id/close', async (c) => {
 // un solo resumen. Un negocio puede abrir y cerrar caja varias veces —cambio de
 // turno, dos cajeros, una caja que se cerró por error— y hasta ahora la única
 // forma de saber cuánto vendió el día era sumar los tiquetes a mano.
+//
+// EL ARQUEO DEL DÍA NO SE REHACE: SE SUMAN LOS ARQUEOS QUE YA SE HICIERON.
+//
+// Rehacerlo acá —fondo + ventas vs. lo contado— daba números imposibles por dos
+// razones, las dos vistas en producción:
+//
+//   1. El fondo se sumaba una vez POR CAJA. Tres turnos con el mismo ₡25.910 en
+//      la gaveta imprimían «Fondos de apertura: ₡77.730». Esa plata no se
+//      multiplicó: es la misma que pasa de un turno al siguiente, y así el
+//      turno que cerró a mediodía seguía contándose en el cierre de la tarde.
+//   2. No llevaba los gastos ni los abonos. Un día con ₡5.740 de salidas del
+//      cajón salía marcado «FALTANTE ₡5.740» con la caja perfectamente cuadrada.
+//
+// El cierre de cada caja ya resolvió todo eso y lo guardó en `cierre_detalle`
+// (`expected_amount`, `closing_amount`, `difference`), con sus gastos, abonos,
+// apartados, anuladas y dólares. El día es la SUMA de esos veredictos. Es la
+// misma regla de siempre: una sola función decide, los demás la leen.
 cashSessions.get('/daily-summary', async (c) => {
   try {
     const tenantId = c.get('tenantId');
@@ -428,11 +463,24 @@ cashSessions.get('/daily-summary', async (c) => {
     const from = `${date}T00:00:00`;
     const to = `${date}T23:59:59.999`;
 
-    const { data: sessions, error } = await db.from('cash_sessions')
-      .select('id, opening_amount, closing_amount, opening_date, closing_date, status, user_id, notes')
+    let sel = 'id, opening_amount, closing_amount, opening_date, closing_date, status, user_id, notes,'
+      + ' cierre_detalle';
+    let res: any = await db.from('cash_sessions')
+      .select(sel)
       .eq('tenant_id', tenantId)
       .gte('opening_date', from).lte('opening_date', to)
       .order('opening_date');
+    /* `cierre_detalle` es de la migración 152: sin ella el consolidado sale con
+       la cuenta vieja en vez de no salir. */
+    if (res.error && /cierre_detalle/.test(res.error.message ?? '')) {
+      sel = sel.replace(', cierre_detalle', '');
+      res = await db.from('cash_sessions')
+        .select(sel)
+        .eq('tenant_id', tenantId)
+        .gte('opening_date', from).lte('opening_date', to)
+        .order('opening_date');
+    }
+    const { data: sessions, error } = res;
     if (error) throw new Error(error.message);
     const list = (sessions ?? []) as any[];
     if (list.length === 0) return ok(c, { date, sessions: [], totals: null });
@@ -474,15 +522,52 @@ cashSessions.get('/daily-summary', async (c) => {
       acc.count++; acc.total += amount;
     }
 
-    const sessionsOut = list.map(s2 => ({
-      id: s2.id,
-      cashier: nameByUser.get(s2.user_id) ?? '',
-      opened_at: s2.opening_date, closed_at: s2.closing_date,
-      status: s2.status,
-      opening_amount: Number(s2.opening_amount ?? 0),
-      closing_amount: Number(s2.closing_amount ?? 0),
-      ...bySession.get(s2.id),
-    }));
+    const num = (v: any) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+
+    const sessionsOut = list.map(s2 => {
+      const v = bySession.get(s2.id);
+      const d: any = s2.cierre_detalle ?? null;
+      const cerrada = s2.status === 'closed';
+      const arqueable = num(v.cash) + num(v.card) + num(v.sinpe);
+
+      /* Entradas y salidas del cajón: un gasto pagado de la gaveta baja lo que
+         debería haber, y sin esto el día lo reportaba como faltante. */
+      const movs: any[] = Array.isArray(d?.cash_movements) ? d.cash_movements : [];
+      const entradas = movs.filter(m => String(m?.type) === 'in')
+        .reduce((t, m) => t + Math.abs(num(m?.amount)), 0);
+      const salidas = movs.filter(m => String(m?.type) === 'out' || String(m?.type) === 'expense')
+        .reduce((t, m) => t + Math.abs(num(m?.amount)), 0);
+
+      /* EL VEREDICTO DE LA CAJA, no uno nuevo. `difference` ya trae gastos,
+         abonos, apartados, dólares y lo excluido. Solo si la caja se cerró
+         antes de que existiera `cierre_detalle` se cae a la cuenta a mano, que
+         es aproximada y por eso se marca. */
+      const conDetalle = cerrada && d && d.difference !== undefined && d.difference !== null;
+      const esperado = conDetalle ? num(d.expected_amount)
+        : num(s2.opening_amount) + arqueable + entradas - salidas;
+      const contado = conDetalle ? num(d.closing_amount) : num(s2.closing_amount);
+      const diferencia = conDetalle ? num(d.difference) : (cerrada ? contado - esperado : 0);
+
+      return {
+        id: s2.id,
+        cashier: nameByUser.get(s2.user_id) ?? '',
+        opened_at: s2.opening_date, closed_at: s2.closing_date,
+        status: s2.status,
+        opening_amount: num(s2.opening_amount),
+        closing_amount: num(s2.closing_amount),
+        arqueable,
+        entradas, salidas,
+        /* Lo que ESTA caja esperaba, contó y descuadró. */
+        esperado: cerrada ? esperado : 0,
+        contado: cerrada ? contado : 0,
+        diferencia,
+        /** false = la diferencia la dedujo el consolidado, no la firmó el cierre. */
+        arqueo_propio: !!conDetalle,
+        ...v,
+      };
+    });
+
+    const cerradas = sessionsOut.filter(s2 => s2.status === 'closed');
 
     const sum = (k: string) => sessionsOut.reduce((acc, s2: any) => acc + Number(s2[k] ?? 0), 0);
     return ok(c, {
@@ -499,6 +584,25 @@ cashSessions.get('/daily-summary', async (c) => {
         arqueable: sum('cash') + sum('card') + sum('sinpe'),
         fondos: sum('opening_amount'),
         contado: sum('closing_amount'),
+
+        /* ── EL ARQUEO DEL DÍA ──
+           Solo cajas CERRADAS: una caja abierta no contó su gaveta, y meterla
+           con «contado 0» le inventaba al día un faltante del tamaño de lo que
+           llevaba vendido. */
+        cerradas: cerradas.length,
+        /** La suma de los descuadres propios. ESTE es el número del día. */
+        diferencia: cerradas.reduce((t, s2: any) => t + Number(s2.diferencia ?? 0), 0),
+        esperado_cerradas: cerradas.reduce((t, s2: any) => t + Number(s2.esperado ?? 0), 0),
+        contado_cerradas: cerradas.reduce((t, s2: any) => t + Number(s2.contado ?? 0), 0),
+        arqueable_cerradas: cerradas.reduce((t, s2: any) => t + Number(s2.arqueable ?? 0), 0),
+        entradas: cerradas.reduce((t, s2: any) => t + Number(s2.entradas ?? 0), 0),
+        salidas: cerradas.reduce((t, s2: any) => t + Number(s2.salidas ?? 0), 0),
+        /* La gaveta: con qué arrancó el día y con qué quedó. El fondo NO se
+           suma por caja, porque es la misma plata pasando de turno en turno. */
+        fondo_inicial: Number(sessionsOut[0]?.opening_amount ?? 0),
+        contado_final: Number(cerradas[cerradas.length - 1]?.contado ?? 0),
+        /** Cuántas cajas cerraron sin arqueo guardado (diferencia deducida). */
+        sin_arqueo_propio: cerradas.filter((s2: any) => !s2.arqueo_propio).length,
         anuladas, anuladas_total: anuladasTotal,
         delivery, delivery_total: deliveryTotal,
       },
