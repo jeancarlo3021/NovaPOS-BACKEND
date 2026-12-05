@@ -6533,6 +6533,28 @@ admin.get('/fe-log/export', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+/**
+ * `clase` — QUÉ COMPROBANTES TRAE LA BITÁCORA.
+ *
+ * Nació para los electrónicos, y por eso filtraba `fe_status not null`. Pero
+ * eso deja fuera lo que más vende un restaurante: el TIQUETE CORRIENTE. Y
+ * cuando hay que buscar a quién se le hizo una factura de ayer, no había dónde
+ * mirar: la bitácora no las tenía y el reporte de ventas no muestra el cliente.
+ *
+ *   electronicas (por omisión) → como siempre: los que fueron a Hacienda.
+ *   corrientes                 → los que NO son comprobante electrónico.
+ *   todas                      → todo junto.
+ *
+ * El default no cambia, así que la pantalla de siempre sigue viendo lo mismo.
+ *
+ * Ojo con el filtro de `corrientes`: va por DOCUMENT_TYPE y no por `fe_status`.
+ * Hay documentos marcados como electrónicos a los que nunca se les llamó a
+ * Hacienda —`fe_status` en nulo, sin clave y sin error—, y filtrar por el
+ * estado los metería entre los corrientes, que es justo lo contrario de lo que
+ * son: están declarados de menos. Por eso vienen aparte y marcados.
+ */
+type ClaseBitacora = 'electronicas' | 'corrientes' | 'todas';
+
 admin.get('/fe-log', async (c) => {
   try {
     const tenantId = c.req.query('tenant_id');
@@ -6541,12 +6563,18 @@ admin.get('/fe-log', async (c) => {
     const to = c.req.query('to');
     const status = c.req.query('status');
     const limit = Math.min(Number(c.req.query('limit') || 500), 2000);
+    const claseRaw = String(c.req.query('clase') ?? 'electronicas');
+    const clase: ClaseBitacora =
+      claseRaw === 'corrientes' || claseRaw === 'todas' ? claseRaw : 'electronicas';
 
     let q = db.from('invoices')
-      .select('id, tenant_id, invoice_number, customer_name, total, issued_at, created_at, document_type, fe_clave, fe_consecutivo, fe_status, fe_error, fe_emailed, fe_request, fe_response, fe_nc_clave, fe_nc_status, fe_nd_clave, fe_nd_status')
-      .not('fe_status', 'is', null)                 // solo comprobantes electrónicos
+      .select('id, tenant_id, invoice_number, customer_name, customer_id, payment_method, total, issued_at, created_at, document_type, fe_clave, fe_consecutivo, fe_status, fe_error, fe_emailed, fe_request, fe_response, fe_nc_clave, fe_nc_status, fe_nd_clave, fe_nd_status')
       .order('created_at', { ascending: false })
       .limit(limit);
+    if (clase === 'electronicas') q = q.not('fe_status', 'is', null);
+    /* Corriente = el tipo de documento NO es electrónico. `is.null` incluido:
+       las ventas viejas se guardaron sin tipo y son tiquetes corrientes. */
+    if (clase === 'corrientes') q = q.or('document_type.eq.ticket,document_type.is.null');
     if (tenantId) q = q.eq('tenant_id', tenantId);
     if (status)   q = q.eq('fe_status', status);
     if (from)     q = q.gte('created_at', from);
@@ -6562,9 +6590,10 @@ admin.get('/fe-log', async (c) => {
     // reintenta sin ellas.
     if (error && /fe_request|fe_response|fe_emailed/.test(error.message)) {
       let q2 = db.from('invoices')
-        .select('id, tenant_id, invoice_number, customer_name, total, issued_at, created_at, document_type, fe_clave, fe_consecutivo, fe_status, fe_error, fe_nc_clave, fe_nc_status, fe_nd_clave, fe_nd_status')
-        .not('fe_status', 'is', null)
+        .select('id, tenant_id, invoice_number, customer_name, customer_id, payment_method, total, issued_at, created_at, document_type, fe_clave, fe_consecutivo, fe_status, fe_error, fe_nc_clave, fe_nc_status, fe_nd_clave, fe_nd_status')
         .order('created_at', { ascending: false }).limit(limit);
+      if (clase === 'electronicas') q2 = q2.not('fe_status', 'is', null);
+      if (clase === 'corrientes') q2 = q2.or('document_type.eq.ticket,document_type.is.null');
       if (tenantId) q2 = q2.eq('tenant_id', tenantId);
       if (status)   q2 = q2.eq('fe_status', status);
       if (from)     q2 = q2.gte('created_at', from);
