@@ -860,18 +860,7 @@ users.get('/pin-authorizers', async (c) => {
       .not('pos_pin', 'is', null)
       .limit(1);
     if (error) throw new Error(error.message);
-    /**
-     * `hay_pin` = ¿hay ALGÚN usuario con PIN, del rol que sea?
-     *
-     * Lo pregunta el salón para el PIN del mesero, que no es una autorización
-     * sino una identificación: quién se hace cargo de la cuenta. Si en el
-     * negocio nadie tiene PIN, pedirlo deja la mesa sin poder abrirse —no hay
-     * ningún PIN que sirva—, así que ahí se abre a nombre de quien está
-     * adentro del sistema y listo.
-     */
-    const { data: conPin } = await db.from('users')
-      .select('id').eq('tenant_id', tenantId).not('pos_pin', 'is', null).limit(1);
-    return ok(c, { hay: (data ?? []).length > 0, hay_pin: (conPin ?? []).length > 0 });
+    return ok(c, { hay: (data ?? []).length > 0 });
   } catch (err: any) {
     return fail(c, err.message, 500);
   }
