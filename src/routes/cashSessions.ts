@@ -271,18 +271,50 @@ cashSessions.get('/:id/invoices', async (c) => {
        o anterior al vínculo) caía en las dos y se contaba dos veces, una en
        cada cierre. La venta es del turno que estaba abierto cuando se hizo: el
        de la apertura más reciente antes de la factura. */
-    const desde = (sess as any).opening_date;
-    let hasta = (sess as any).closing_date ?? new Date().toISOString();
+    /**
+     * DOS RELOJES DISTINTOS, Y ACÁ SE PERDÍAN VENTAS ENTERAS.
+     *
+     * `cash_sessions.opening_date` se guarda en UTC con zona
+     * (`2026-12-04T22:49:05+00:00`), pero `invoices.issued_at` se guarda en
+     * RELOJ DE PARED de Costa Rica y sin zona (`2026-12-04T16:49:42`). Son el
+     * mismo instante escrito de dos formas, y el servidor lee la fecha sin
+     * zona como si fuera UTC: 16:49 le parece SEIS HORAS ANTES de las 22:49.
+     *
+     * Entonces esta ventana —«facturas entre que la caja abrió y cerró»—
+     * dejaba fuera las primeras seis horas del turno. Un negocio que abre a la
+     * una de la tarde y cierra a las tres de la mañana perdía del cierre todo
+     * lo vendido hasta las siete de la noche: justo el caso que lo delató.
+     *
+     * Solo pegaba cuando las facturas no están amarradas por
+     * `cash_session_id` —ventas offline, o de antes de que existiera el
+     * vínculo—, que es precisamente cuando esta ventana es lo único que hay.
+     *
+     * Costa Rica es UTC−6 todo el año: se le restan seis horas al instante y
+     * se manda sin zona, en el mismo reloj en que están escritas las ventas.
+     */
+    const aRelojDePared = (iso: string): string => {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      return new Date(d.getTime() - 6 * 3600 * 1000).toISOString().replace(/\.\d+Z$/, '').replace('Z', '');
+    };
+    const desde = aRelojDePared((sess as any).opening_date);
+    let hasta = aRelojDePared((sess as any).closing_date ?? new Date().toISOString());
     const dueno = (sess as any).user_id;
     if (dueno) {
       const { data: siguientes } = await db.from('cash_sessions')
         .select('id, opening_date')
         .eq('tenant_id', tenantId).eq('user_id', dueno)
         .neq('id', id)
-        .gt('opening_date', desde)
+        /* Acá sí va el instante en UTC: se compara `opening_date` con
+           `opening_date`, los dos del mismo reloj. */
+        .gt('opening_date', (sess as any).opening_date)
         .order('opening_date').limit(1);
       const corte = (siguientes ?? [])[0]?.opening_date;
-      if (corte && String(corte) < String(hasta)) hasta = String(corte);
+      /* El corte viene de `cash_sessions` (UTC) y se compara con `hasta`, que
+         ya está en reloj de pared: hay que pasarlo al mismo reloj o el recorte
+         se adelanta seis horas y vuelve a dejar ventas afuera. */
+      const corteReloj = corte ? aRelojDePared(String(corte)) : null;
+      if (corteReloj && corteReloj < hasta) hasta = corteReloj;
     }
     let q = db.from('invoices').select('*')
       .eq('tenant_id', tenantId)
@@ -460,8 +492,29 @@ cashSessions.get('/daily-summary', async (c) => {
     // Día en hora de CR: sin esto, cerrar a las 7pm caía en el día siguiente UTC.
     const date = c.req.query('date')
       || new Date().toLocaleDateString('en-CA', { timeZone: 'America/Costa_Rica' });
-    const from = `${date}T00:00:00`;
-    const to = `${date}T23:59:59.999`;
+    /**
+     * EL DÍA, EN HORA DE COSTA RICA. Acá se perdían cierres enteros.
+     *
+     * `opening_date` se guarda en UTC (`…+00:00`) y la ventana se armaba sin
+     * zona: `2026-12-04T00:00:00` a `T23:59:59`. Para una caja que abre a la
+     * una de la tarde eso funciona por casualidad —13:00 CR son 19:00 UTC del
+     * mismo día—, pero para la que abre de noche, no: a las 8 p. m. de Costa
+     * Rica el reloj UTC ya marca las 2 de la mañana del día SIGUIENTE, así que
+     * la caja quedaba guardada en otro día.
+     *
+     * Resultado: al cerrar a las 3 de la mañana y pedir el consolidado del día
+     * en que se abrió, el servidor no encontraba esa caja y el tiquete salía
+     * «no hay cierres para consolidar» —o peor, salía con la caja equivocada—.
+     * Justo los negocios de noche, que son los que cierran de madrugada.
+     *
+     * Costa Rica es UTC−6 todo el año (no mueve el reloj), así que el día va
+     * de las 06:00 UTC a las 05:59:59 UTC del siguiente. Sin librerías y sin
+     * ambigüedad.
+     */
+    const finDelDia = new Date(`${date}T06:00:00.000Z`);
+    finDelDia.setUTCDate(finDelDia.getUTCDate() + 1);
+    const from = `${date}T06:00:00.000Z`;
+    const to = new Date(finDelDia.getTime() - 1).toISOString();
 
     let sel = 'id, opening_amount, closing_amount, opening_date, closing_date, status, user_id, notes,'
       + ' cierre_detalle';
