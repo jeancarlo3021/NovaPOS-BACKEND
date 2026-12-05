@@ -95,3 +95,53 @@ UPDATE invoices
 --
 -- Cuando lleve un mes andando y los reportes cuadren, se suelta el respaldo:
 --   ALTER TABLE invoices DROP COLUMN issued_at_antes;
+
+-- ════════════════════════════════════════════════════════════════════════════
+-- CORRECCIÓN, escrita DESPUÉS de correrla en producción el 5-dic-2026
+-- ════════════════════════════════════════════════════════════════════════════
+--
+-- ME EQUIVOQUÉ EN UN DATO Y LOS PASOS 2 Y 4 NO ALCANZAN SOLOS.
+--
+-- Arriba dice que `issued_at` es `timestamptz`. NO LO ES: es
+-- `timestamp WITHOUT time zone`. Lo di por cierto porque así lo decía un
+-- comentario del código (`src/utils/datetime.ts`) en vez de preguntárselo a la
+-- base, y es justo el dato del que depende todo este archivo.
+--
+-- La consecuencia: una columna sin zona entra y sale sin zona, así que el
+-- `ALTER ROLE` del paso 4 NO la toca. Con el paso 2 corrido, la columna quedó
+-- guardando los dígitos del instante UTC —`2026-12-05T04:33:40` para una venta
+-- hecha a las 22:33 de Costa Rica— y todas las pantallas que leen los dígitos
+-- literalmente pasaron a mostrar seis horas de más.
+--
+-- FALTA ESTO, que es lo que convierte la columna en lo que este archivo
+-- siempre supuso que era. Es una sola sentencia y, con los dígitos ya en UTC,
+-- deja el instante correcto y con zona:
+
+ALTER TABLE invoices
+  ALTER COLUMN issued_at TYPE timestamptz
+  USING issued_at AT TIME ZONE 'UTC';
+
+-- Después de esto:
+--   · la API devuelve `2026-12-04T22:33:40-06:00`, así que lo que lee los
+--     dígitos muestra 22:33 —la hora que vio el cajero— y lo que interpreta la
+--     fecha también acierta;
+--   · los 54 filtros que comparan contra fechas sin zona se leen en hora de
+--     Costa Rica, por el `ALTER ROLE` del paso 4.
+--
+-- Si falla porque una VISTA depende de la columna, el error dice cuál: hay que
+-- borrarla, correr esto y volver a crearla. No se fuerza.
+--
+-- ── VUELTA ATRÁS EXACTA, desde el estado actual ───────────────────────────
+-- `issued_at_antes` es `timestamptz` y guarda el instante original. Para volver
+-- al estado anterior a TODO esto, con la columna otra vez sin zona:
+--
+--   ALTER TABLE invoices
+--     ALTER COLUMN issued_at TYPE timestamp
+--     USING issued_at AT TIME ZONE 'UTC';
+--   UPDATE invoices
+--      SET issued_at = issued_at_antes AT TIME ZONE 'UTC'
+--    WHERE issued_at_antes IS NOT NULL;
+--
+-- El `AT TIME ZONE 'UTC'` no es decorativo: sin él, la conversión usa la zona
+-- de la sesión —que ahora es Costa Rica— y el resultado se corre seis horas
+-- otra vez, en la dirección contraria.
