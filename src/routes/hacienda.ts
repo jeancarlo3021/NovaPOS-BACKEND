@@ -908,6 +908,55 @@ hacienda.post('/refresh-status', async (c) => {
 // POST /refresh-pending — consulta en Hacienda TODOS los comprobantes en proceso
 // (fe_status='sent') y actualiza su estado. Para que FE Facturas no se quede en
 // "pendiente" sin que nadie consulte uno por uno.
+/**
+ * POST /receive-emails — LEER EL CORREO AHORA, a pedido del usuario.
+ *
+ * ── Por qué hace falta ─────────────────────────────────────────────────────
+ * La lectura del correo vivía SOLO en un cron externo. Eso tiene dos agujeros
+ * que el negocio ve como «no carga todas las facturas»:
+ *
+ *  1. Si el cron se cae —o alguien lo pausa, o se le vence el servicio— nadie
+ *     se entera: la bandeja simplemente deja de crecer. Pasó: el último correo
+ *     examinado de una instalación quedó en las 18:45 del día anterior.
+ *  2. Cada corrida tiene presupuesto de tiempo (unos 22 s). Cuando entran
+ *     muchos correos de golpe, una corrida mira los más nuevos y los demás
+ *     esperan la corrida siguiente, 15 minutos después. Mientras tanto, esas
+ *     facturas «no cargan» y no hay forma de apurarlas.
+ *
+ * Con esto el usuario puede leer el correo cuando quiera, y la pantalla sabe
+ * CUÁNTOS quedaron sin mirar para volver a llamar hasta terminar.
+ *
+ * Solo dueño o admin: lee un buzón compartido por todos los negocios y cuesta
+ * tiempo de servidor. Y con una espera mínima entre llamadas, porque tocar un
+ * botón diez veces no lee el correo diez veces más rápido: solo castiga al
+ * servidor de correo.
+ */
+const ULTIMA_LECTURA = new Map<string, number>();
+const ESPERA_ENTRE_LECTURAS_MS = 20_000;
+
+hacienda.post('/receive-emails', async (c) => {
+  try {
+    if (!['owner', 'admin'].includes(String(c.get('role')))) {
+      return fail(c, 'Solo el dueño o un admin puede leer el correo de recepción', 403);
+    }
+    const tenantId = c.get('tenantId');
+    const ahora = Date.now();
+    const ultima = ULTIMA_LECTURA.get(tenantId) ?? 0;
+    const falta = ESPERA_ENTRE_LECTURAS_MS - (ahora - ultima);
+    if (falta > 0) {
+      return fail(c, `Esperá ${Math.ceil(falta / 1000)} segundos: la lectura anterior acaba de correr.`, 429);
+    }
+    ULTIMA_LECTURA.set(tenantId, ahora);
+
+    const { fetchAndProcessReceivedEmails } = await import('../services/receivedEmails.js');
+    /* 20 s: debajo del corte del servidor, y le deja aire a la respuesta. */
+    const r = await fetchAndProcessReceivedEmails({ presupuestoMs: 20_000 });
+    return ok(c, r);
+  } catch (err: any) {
+    return fail(c, err?.message ?? 'No se pudo leer el correo', 500);
+  }
+});
+
 hacienda.post('/refresh-pending', async (c) => {
   const inicio = Date.now();
   try {

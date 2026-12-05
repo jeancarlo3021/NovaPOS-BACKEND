@@ -241,12 +241,35 @@ async function uidsYaVistos(cuenta: string, buzon: string, uidvalidity: number |
 }
 
 /** Anota que un correo ya se examinó. Nunca rompe la corrida. */
-async function anotarVisto(cuenta: string, buzon: string, uidvalidity: number | null, uid: number, conComprobante: boolean) {
+async function anotarVisto(
+  cuenta: string, buzon: string, uidvalidity: number | null, uid: number, conComprobante: boolean,
+  detalle?: { motivo: string; asunto: string | null; de: string; adjuntos: number; xmls: number },
+) {
+  const fila: Record<string, any> = {
+    cuenta, buzon, uidvalidity, uid, con_comprobante: conComprobante,
+    visto_at: new Date().toISOString(),
+  };
+  if (detalle) {
+    fila.motivo = detalle.motivo;
+    fila.asunto = (detalle.asunto ?? '').slice(0, 300) || null;
+    fila.remitente = (detalle.de ?? '').slice(0, 200) || null;
+    fila.adjuntos = detalle.adjuntos;
+    fila.xmls = detalle.xmls;
+  }
   try {
-    await db.from('recepcion_correos_vistos').upsert({
-      cuenta, buzon, uidvalidity, uid, con_comprobante: conComprobante,
-      visto_at: new Date().toISOString(),
-    }, { onConflict: 'cuenta,buzon,uid' });
+    const { error } = await db.from('recepcion_correos_vistos')
+      .upsert(fila, { onConflict: 'cuenta,buzon,uid' });
+    /* Las columnas del motivo pueden no existir todavía (migración sin correr):
+       se vuelve a anotar sin ellas, porque avanzar el cursor importa más que el
+       diagnóstico. Si esto no se guarda, la próxima corrida repite el correo. */
+    if (error && /column .* does not exist/i.test(error.message)) {
+      await db.from('recepcion_correos_vistos').upsert({
+        cuenta, buzon, uidvalidity, uid, con_comprobante: conComprobante,
+        visto_at: new Date().toISOString(),
+      }, { onConflict: 'cuenta,buzon,uid' });
+    } else if (error) {
+      throw new Error(error.message);
+    }
   } catch (e: any) {
     console.warn('[recepción] no se pudo anotar el correo visto:', e?.message);
   }
@@ -463,7 +486,18 @@ export async function fetchAndProcessReceivedEmails(
                     xmls.push(x);
                   }
                 }
-                if (partes.length === 0) completo = true;
+                /**
+                 * SE BAJA ENTERO TAMBIÉN CUANDO LAS PARTES NO DIERON NADA.
+                 *
+                 * Antes el respaldo solo entraba si el correo no declaraba
+                 * NINGUNA parte útil. Pero hay un caso peor y más común: que
+                 * declare alguna —un PDF que pasó el filtro por el nombre, o
+                 * un adjunto con el tipo mal puesto— y que de esas partes no
+                 * salga ni un XML. Ahí `partes.length > 0` y el respaldo no
+                 * entraba: el correo quedaba sin comprobante, sin leer, y sin
+                 * explicación. Son los que «no cargan nunca».
+                 */
+                if (partes.length === 0 || xmls.length === 0) completo = true;
               } catch (e: any) {
                 console.warn('[recepción] no se pudo bajar por partes, se baja entero:', e?.message);
                 completo = true;
@@ -490,13 +524,24 @@ export async function fetchAndProcessReceivedEmails(
                 debugInfo.push({ subject: asunto, from: emailFrom, attachments: adjuntosDebug, xmlFound: xmls.length, completo });
               }
               let anyRelevant = false;
+              /**
+               * EL MOTIVO, ANOTADO. Era lo que faltaba para poder responder
+               * «¿por qué esta factura no cargó?».
+               *
+               * Se guardaba solo si el correo tenía comprobante o no (un sí/no),
+               * así que un correo que no cargó podía ser cuatro cosas muy
+               * distintas —sin adjunto, un XML que no es comprobante, un
+               * comprobante de OTRA cédula, o un error al guardar— y había que
+               * adivinar cuál. Con el motivo, se mira la tabla y se sabe.
+               */
+              let motivo = 'sin-xml';
               for (const xml of xmls) {
                 const r = await processXml(xml, emailFrom, tenantIndex);
-                if (r === 'ok') { summary.processed++; anyRelevant = true; }
-                else if (r === 'dup') { summary.duplicates++; anyRelevant = true; }
-                else if (r === 'no-tenant') { summary.noTenant++; anyRelevant = true; }
-                else if (r === 'error') summary.errors++;
-                else summary.skipped++;
+                if (r === 'ok') { summary.processed++; anyRelevant = true; motivo = 'ok'; }
+                else if (r === 'dup') { summary.duplicates++; anyRelevant = true; if (motivo !== 'ok') motivo = 'duplicado'; }
+                else if (r === 'no-tenant') { summary.noTenant++; anyRelevant = true; if (motivo !== 'ok') motivo = 'otra-cedula'; }
+                else if (r === 'error') { summary.errors++; if (motivo !== 'ok') motivo = 'error-al-guardar'; }
+                else { summary.skipped++; if (motivo !== 'ok') motivo = 'xml-no-comprobante'; }
               }
               // Marcar como leído solo si el correo tenía algún comprobante relevante
               // (así los correos sin XML se quedan sin leer por si hay que revisarlos).
@@ -507,7 +552,11 @@ export async function fetchAndProcessReceivedEmails(
               /* Queda anotado que ya se miró —con comprobante o sin él—, para
                  que la próxima corrida AVANCE en vez de repetir los mismos.
                  En modo prueba no: ahí se quiere poder volver a correrlo. */
-              if (!debug) await anotarVisto(user, buzon, uidvalidity, Number(uid), anyRelevant);
+              if (!debug) {
+                await anotarVisto(user, buzon, uidvalidity, Number(uid), anyRelevant, {
+                  motivo, asunto, de: emailFrom, adjuntos: adjuntosDebug.length, xmls: xmls.length,
+                });
+              }
             } catch (e: any) {
               summary.errors++;
               console.warn('[recepción] error procesando correo:', e?.message);
