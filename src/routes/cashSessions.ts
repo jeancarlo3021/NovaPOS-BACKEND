@@ -110,12 +110,75 @@ cashSessions.get('/active', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+/**
+ * EL PIN DEL DUEÑO, COMPROBADO EN EL SERVIDOR.
+ *
+ * Va acá y no en la pantalla porque una comprobación de rol hecha en el
+ * navegador la salta cualquiera con las herramientas de desarrollo, y lo que
+ * estas trabas cuidan es la gaveta: la plata que entra y sale sin pasar por una
+ * venta, y el arqueo con que se compara al final del turno.
+ *
+ * Quién autoriza: SOLO el dueño y el admin. El mesero y el cajero no, aunque
+ * tengan PIN —lo tienen para identificarse en el punto de venta, que es otra
+ * cosa—. Si lo pudiera autorizar el mismo turno que maneja la caja, el control
+ * dejaría de comparar dos manos distintas.
+ *
+ * Devuelve quién autorizó, para que quede con nombre: una autorización sin
+ * nombre no se le puede preguntar a nadie después.
+ */
+async function autorizaConPin(
+  tenantId: string, pin: string, ajustes: any,
+): Promise<{ ok: true; nombre: string } | { ok: false; motivo: string; estado: number }> {
+  const limpio = String(pin ?? '').trim();
+  if (!limpio) {
+    return { ok: false, estado: 403, motivo: 'Este negocio pide el PIN del dueño o admin.' };
+  }
+  const { data: quien } = await db.from('users')
+    .select('id, role, full_name, email')
+    .eq('tenant_id', tenantId).eq('pos_pin', limpio).maybeSingle();
+  const q: any = quien;
+  if (q && ['owner', 'admin'].includes(String(q.role))) {
+    return { ok: true, nombre: String(q.full_name || q.email || 'Autorizado') };
+  }
+  /* EL PIN VIEJO DE AJUSTES, también. No porque sea bueno —es uno solo para
+     todo el negocio y no dice quién autorizó— sino porque la pantalla lo
+     acepta: si acá no se aceptara, en los negocios que todavía lo usan el
+     cajero vería «autorizado» y el servidor le diría que no. */
+  const viejo = String(ajustes?.void_pin ?? ajustes?.voidPin ?? '').trim();
+  if (viejo && limpio === viejo) return { ok: true, nombre: 'PIN del negocio' };
+  /* El mismo mensaje para «no existe» y para «existe pero no autoriza»: decir
+     cuál de las dos es le confirma a quien prueba PINes que acertó uno. */
+  return { ok: false, estado: 401, motivo: 'PIN no autorizado' };
+}
+
+/** Los ajustes generales del negocio, para leer qué trabas pidió. */
+async function ajustesGenerales(tenantId: string): Promise<any> {
+  const { data } = await db.from('settings')
+    .select('config').eq('tenant_id', tenantId).eq('type', 'general').maybeSingle();
+  return (data as any)?.config ?? {};
+}
+
 cashSessions.post('/open', async (c) => {
   try {
     const tenantId = c.get('tenantId');
     const userId   = c.get('userId');
-    const parsed   = OpenSchema.safeParse(await c.req.json());
+    const cuerpo   = await c.req.json();
+    const parsed   = OpenSchema.safeParse(cuerpo);
     if (!parsed.success) return fail(c, parsed.error.message, 422);
+
+    /**
+     * ¿El negocio pide PIN para ABRIR la caja?
+     *
+     * Abrir la caja es declarar con cuánto efectivo arranca el turno, y ese
+     * número es la base contra la que se compara todo al cerrar. Si lo pone
+     * quien después maneja la gaveta, un faltante se tapa declarando de más al
+     * abrir, y el cierre cuadra igual.
+     */
+    const ajustesApertura = await ajustesGenerales(tenantId);
+    if (ajustesApertura.cashSessionPin === true) {
+      const r = await autorizaConPin(tenantId, (cuerpo as any)?.pin, ajustesApertura);
+      if (!r.ok) return fail(c, r.motivo, r.estado);
+    }
 
     // Solo una caja abierta POR USUARIO (no por tenant). Así cada cajero
     // maneja su propia sesión sin bloquear a los demás.
@@ -430,8 +493,22 @@ cashSessions.post('/:id/close', async (c) => {
   try {
     const tenantId = c.get('tenantId');
     const { id }   = c.req.param();
-    const parsed   = CloseSchema.safeParse(await c.req.json());
+    const cuerpoCierre = await c.req.json();
+    const parsed   = CloseSchema.safeParse(cuerpoCierre);
     if (!parsed.success) return fail(c, parsed.error.message, 422);
+
+    /**
+     * ¿El negocio pide PIN para CERRAR la caja?
+     *
+     * El cierre es el momento en que se declara lo contado y se da el turno por
+     * cuadrado. Es también donde un faltante se vuelve definitivo, así que es
+     * justo donde hace falta una segunda mano.
+     */
+    const ajustesCierre = await ajustesGenerales(tenantId);
+    if (ajustesCierre.cashSessionPin === true) {
+      const r = await autorizaConPin(tenantId, (cuerpoCierre as any)?.pin, ajustesCierre);
+      if (!r.ok) return fail(c, r.motivo, r.estado);
+    }
 
     // Cajas fantasma: si el usuario tenía más de una abierta, cerrar solo la
     // actual dejaba la vieja viva — y al rato el POS la mostraba como si la caja
@@ -802,31 +879,14 @@ cashSessions.post('/:id/movements', async (c) => {
     const delSistema = esApertura || esCierre;
 
     if (!delSistema) {
-      const { data: aj } = await db.from('settings')
-        .select('config').eq('tenant_id', tenantId).eq('type', 'general').maybeSingle();
-      const ajustes = (aj as any)?.config ?? {};
-      const exigePin = ajustes.cashMovementPin === true;
-      if (exigePin) {
-        const pin = String(body.pin ?? '').trim();
-        if (!pin) {
-          return fail(c, 'Este negocio pide el PIN del dueño o admin para las entradas y '
-            + 'salidas de caja.', 403);
+      const ajustes = await ajustesGenerales(tenantId);
+      if (ajustes.cashMovementPin === true) {
+        const r = await autorizaConPin(tenantId, body.pin, ajustes);
+        if (!r.ok) {
+          return fail(c, r.estado === 403
+            ? 'Este negocio pide el PIN del dueño o admin para las entradas y salidas de caja.'
+            : r.motivo, r.estado);
         }
-        const { data: quien } = await db.from('users')
-          .select('id, role, full_name, email')
-          .eq('tenant_id', tenantId).eq('pos_pin', pin).maybeSingle();
-        const esUsuario = !!quien && ['owner', 'admin'].includes(String((quien as any).role));
-        /* EL PIN VIEJO DE AJUSTES, también. No porque sea bueno —es uno solo
-           para todo el negocio y no dice quién autorizó— sino porque la
-           pantalla lo acepta: si acá no se aceptara, en los negocios que
-           todavía lo usan el cajero vería «autorizado» y el servidor le diría
-           que no, sin entender por qué. */
-        const pinViejo = String(ajustes.void_pin ?? ajustes.voidPin ?? '').trim();
-        const esViejo = !!pinViejo && pin === pinViejo;
-        /* El mismo mensaje para «no existe» y para «existe pero no autoriza»:
-           decir cuál de las dos es le confirma a quien prueba PINes que
-           acertó uno. */
-        if (!esUsuario && !esViejo) return fail(c, 'PIN no autorizado', 401);
       }
     }
 
