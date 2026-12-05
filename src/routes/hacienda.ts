@@ -3805,27 +3805,61 @@ hacienda.get('/fe-xml-lote', async (c) => {
   } catch (err: any) { return fail(c, err.message, err?.status ?? 500); }
 });
 
+/**
+ * EL PDF DEL COMPROBANTE, como lo dibuja Alanube.
+ *
+ * Es la representación gráfica: lo que el cliente entiende. El que VALE ante
+ * Hacienda es el XML —eso no cambia— pero cuando un negocio reclama «mandame la
+ * factura», lo que quiere es el papel, y hasta ahora desde el panel solo se
+ * podía bajar el XML, que un cliente no sabe abrir.
+ *
+ * Sale del mismo sitio que el adjunto del correo (`getDocumentPdf`), así que es
+ * exactamente el mismo archivo que ya recibe el cliente por correo.
+ *
+ * Atiende también las notas de crédito y débito, que en la bitácora son filas
+ * propias: son documentos distintos ante Hacienda y cada uno tiene su PDF.
+ */
+export async function obtenerPdfDelComprobante(
+  tenantId: string, invoiceId: string, kind: 'invoice' | 'nc' | 'nd' = 'invoice',
+) {
+  const { data: inv } = await db.from('invoices')
+    .select('fe_consecutivo, fe_clave, document_type, fe_nc_clave, fe_nc_doc_id, fe_nd_clave, fe_nd_doc_id')
+    .eq('id', invoiceId).eq('tenant_id', tenantId).maybeSingle();
+  if (!inv) throw conEstado('Factura no encontrada', 404);
+  const i = inv as any;
+
+  const doc = kind === 'nc'
+    ? { clave: i.fe_nc_clave, docId: i.fe_nc_doc_id, tipo: 'credit-note' }
+    : kind === 'nd'
+      ? { clave: i.fe_nd_clave, docId: i.fe_nd_doc_id, tipo: 'debit-note' }
+      : { clave: i.fe_clave, docId: i.fe_consecutivo, tipo: feKindOf(i.document_type) };
+
+  if (!doc.clave) throw conEstado('Este comprobante no fue emitido electrónicamente.', 422);
+  if (!doc.docId) {
+    throw conEstado(
+      'Este comprobante no tiene el id de Alanube guardado, así que no se puede pedir su PDF. '
+      + 'Si se importó por clave, cargá el «Consecutivo de Alanube» del correo.', 404);
+  }
+
+  const cfg = await loadFEConfig(tenantId);
+  const companyId = feCompanyId(cfg);
+  if (!companyId) throw conEstado('La empresa no está registrada en Alanube', 422);
+
+  const resp: any = await alanube.forTenant(cfg)
+    .getDocumentPdf(String(doc.docId), String(doc.tipo), String(companyId));
+  const pdf = await toB64(resp?.pdf ?? deepFind(resp, /^pdf$/i, 12_000_000));
+  if (!pdf) throw conEstado('Alanube todavía no publica el PDF de este comprobante. Probá en unos minutos.', 404);
+
+  return { pdf, filename: `${doc.clave || invoiceId}.pdf` };
+}
+
 hacienda.get('/fe-pdf/:id', async (c) => {
   try {
-    const tenantId = c.get('tenantId');
-    const { id } = c.req.param();
-    const { data: inv } = await db.from('invoices')
-      .select('fe_consecutivo, fe_clave, document_type')
-      .eq('id', id).eq('tenant_id', tenantId).maybeSingle();
-    if (!inv) return fail(c, 'Factura no encontrada', 404);
-    const docId = (inv as any).fe_consecutivo;
-    if (!docId) return fail(c, 'Este comprobante no tiene documento en Alanube', 404);
-
-    const cfg = await loadFEConfig(tenantId);
-    const companyId = (String(cfg.environment ?? 'production') === 'sandbox'
-      ? cfg.alanube_company_id_sandbox : cfg.alanube_company_id_production) ?? cfg.alanube_company_id;
-    if (!companyId) return fail(c, 'La empresa no está registrada en Alanube', 422);
-    const resp: any = await alanube.forTenant(cfg)
-      .getDocumentPdf(String(docId), feKindOf((inv as any).document_type), String(companyId));
-    const pdf = await toB64(resp?.pdf ?? deepFind(resp, /^pdf$/i, 12_000_000));
-    if (!pdf) return fail(c, 'PDF no disponible en Alanube todavía', 404);
-    return ok(c, { pdf, filename: `${(inv as any).fe_clave || id}.pdf` });
-  } catch (err: any) { return fail(c, err.message, 500); }
+    const kind = c.req.query('kind');
+    return ok(c, await obtenerPdfDelComprobante(
+      c.get('tenantId'), c.req.param('id'),
+      kind === 'nc' || kind === 'nd' ? kind : 'invoice'));
+  } catch (err: any) { return fail(c, err.message, err?.status ?? 500); }
 });
 
 // GET /consecutivo-audit?from=&to= — TRAZABILIDAD de la numeración.

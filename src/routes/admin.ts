@@ -6148,6 +6148,28 @@ admin.get('/fe-xml/:id', async (c) => {
   } catch (err: any) { return fail(c, err.message, err?.status ?? 500); }
 });
 
+/**
+ * GET /fe-pdf/:id — descarga el PDF del comprobante desde la bitácora.
+ *
+ * El XML es el que vale ante Hacienda, pero cuando un negocio pide «mandame la
+ * factura» lo que quiere es el papel: el XML no lo sabe abrir nadie. Es el
+ * MISMO archivo que el cliente recibe adjunto en el correo.
+ *
+ * Acepta las filas de notas de la bitácora («<id>-nc» / «<id>-nd»): son
+ * documentos distintos ante Hacienda y cada uno tiene su PDF.
+ */
+admin.get('/fe-pdf/:id', async (c) => {
+  try {
+    const raw = c.req.param('id');
+    const kind = /-nc$/.test(raw) ? 'nc' : /-nd$/.test(raw) ? 'nd' : 'invoice';
+    const id = raw.replace(/-(nc|nd)$/, '');
+    const { data: inv } = await db.from('invoices').select('tenant_id').eq('id', id).maybeSingle();
+    if (!inv) return fail(c, 'Factura no encontrada', 404);
+    const { obtenerPdfDelComprobante } = await import('./hacienda.js');
+    return ok(c, await obtenerPdfDelComprobante((inv as any).tenant_id, id, kind));
+  } catch (err: any) { return fail(c, err.message, err?.status ?? 500); }
+});
+
 admin.post('/fe-refresh/:id', async (c) => {
   try {
     const raw = c.req.param('id');
@@ -6571,7 +6593,25 @@ admin.get('/fe-log', async (c) => {
       .select('id, tenant_id, invoice_number, customer_name, customer_id, payment_method, total, issued_at, created_at, document_type, fe_clave, fe_consecutivo, fe_status, fe_error, fe_emailed, fe_request, fe_response, fe_nc_clave, fe_nc_status, fe_nd_clave, fe_nd_status')
       .order('created_at', { ascending: false })
       .limit(limit);
-    if (clase === 'electronicas') q = q.not('fe_status', 'is', null);
+    /**
+     * ELECTRÓNICO SE DECIDE POR EL TIPO DE DOCUMENTO, NO POR EL ESTADO.
+     *
+     * Esto filtraba `fe_status not null`, y así la bitácora escondía justo lo
+     * que hay que ver en ella: las ventas marcadas como comprobante electrónico
+     * a las que NUNCA se llamó a Hacienda. Sin estado, sin clave y sin error, no
+     * salían en ningún filtro —ni en «electrónicas», porque no tienen estado, ni
+     * en «corrientes», porque no son corrientes—. Son las que están declaradas
+     * de menos, o sea las urgentes, y eran las únicas invisibles.
+     *
+     * La pantalla del propio negocio ya las listaba con esta misma expresión
+     * (ver `GET /hacienda/invoices`); el panel se había quedado atrás.
+     *
+     * Entran marcadas SIN DECLARAR, que es lo que son.
+     */
+    if (clase === 'electronicas') {
+      q = q.or('document_type.eq.tiquete_electronico,document_type.eq.factura_electronica,'
+        + 'document_type.eq.nota_credito,document_type.eq.nota_debito,fe_clave.not.is.null');
+    }
     /* Corriente = el tipo de documento NO es electrónico. `is.null` incluido:
        las ventas viejas se guardaron sin tipo y son tiquetes corrientes. */
     if (clase === 'corrientes') q = q.or('document_type.eq.ticket,document_type.is.null');
@@ -6592,7 +6632,10 @@ admin.get('/fe-log', async (c) => {
       let q2 = db.from('invoices')
         .select('id, tenant_id, invoice_number, customer_name, customer_id, payment_method, total, issued_at, created_at, document_type, fe_clave, fe_consecutivo, fe_status, fe_error, fe_nc_clave, fe_nc_status, fe_nd_clave, fe_nd_status')
         .order('created_at', { ascending: false }).limit(limit);
-      if (clase === 'electronicas') q2 = q2.not('fe_status', 'is', null);
+      if (clase === 'electronicas') {
+        q2 = q2.or('document_type.eq.tiquete_electronico,document_type.eq.factura_electronica,'
+          + 'document_type.eq.nota_credito,document_type.eq.nota_debito,fe_clave.not.is.null');
+      }
       if (clase === 'corrientes') q2 = q2.or('document_type.eq.ticket,document_type.is.null');
       if (tenantId) q2 = q2.eq('tenant_id', tenantId);
       if (status)   q2 = q2.eq('fe_status', status);
