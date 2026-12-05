@@ -671,10 +671,80 @@ cashSessions.get('/:id/movements', async (c) => {
 });
 
 // POST /:id/movements — register cash movement
+/**
+ * POST /:id/movements — una entrada o una salida de la gaveta.
+ *
+ * ── POR QUÉ PIDE PIN (cuando el negocio lo exige) ──────────────────────────
+ * Una salida de efectivo es la forma más corta de sacar plata y que el arqueo
+ * siga cuadrando: se registra «Gasto operativo ₡20.000», lo esperado baja
+ * veinte mil y la caja cierra perfecta. No hay venta, no hay factura y no hay
+ * nada con qué comparar.
+ *
+ * Y la comprobación tiene que estar ACÁ. Pedir el PIN solo en la pantalla deja
+ * la traba del lado del navegador: quien quiera saltarla manda este mismo POST
+ * a mano, que es precisamente lo que haría para sacar plata sin que nadie
+ * firme.
+ *
+ * ── LOS DOS MOVIMIENTOS DEL SISTEMA ────────────────────────────────────────
+ * La apertura y el cierre de caja también entran por acá y nadie los teclea:
+ * los manda la pantalla al abrir y al cerrar. Si pidieran PIN, abrir la caja
+ * quedaría trabado. Pasan sin PIN, pero solo si CUADRAN con la caja —el monto
+ * tiene que ser el de la apertura o el del cierre de esa misma sesión—; si no,
+ * bastaría con ponerle «Cierre de caja» a una salida de veinte mil para
+ * esquivar el permiso.
+ */
 cashSessions.post('/:id/movements', async (c) => {
   try {
+    const tenantId = c.get('tenantId');
     const { id } = c.req.param();
     const body = await c.req.json();
+
+    /* La caja tiene que ser de ESTE negocio. Sin esto se le podían agregar
+       movimientos a la caja de otro cliente mandando su id. */
+    const { data: caja, error: eCaja } = await db.from('cash_sessions')
+      .select('id, status, opening_amount, closing_amount')
+      .eq('id', id).eq('tenant_id', tenantId).maybeSingle();
+    if (eCaja) throw new Error(eCaja.message);
+    if (!caja) return fail(c, 'Caja no encontrada', 404);
+
+    const monto = Math.abs(Number(body.amount) || 0);
+    const desc = String(body.description ?? '');
+    const esApertura = /^apertura de caja$/i.test(desc.trim())
+      && monto === Math.abs(Number((caja as any).opening_amount) || 0);
+    const esCierre = /^cierre de caja$/i.test(desc.trim())
+      && (caja as any).status === 'closed'
+      && monto === Math.abs(Number((caja as any).closing_amount) || 0);
+    const delSistema = esApertura || esCierre;
+
+    if (!delSistema) {
+      const { data: aj } = await db.from('settings')
+        .select('config').eq('tenant_id', tenantId).eq('type', 'general').maybeSingle();
+      const ajustes = (aj as any)?.config ?? {};
+      const exigePin = ajustes.cashMovementPin === true;
+      if (exigePin) {
+        const pin = String(body.pin ?? '').trim();
+        if (!pin) {
+          return fail(c, 'Este negocio pide el PIN del dueño o admin para las entradas y '
+            + 'salidas de caja.', 403);
+        }
+        const { data: quien } = await db.from('users')
+          .select('id, role, full_name, email')
+          .eq('tenant_id', tenantId).eq('pos_pin', pin).maybeSingle();
+        const esUsuario = !!quien && ['owner', 'admin'].includes(String((quien as any).role));
+        /* EL PIN VIEJO DE AJUSTES, también. No porque sea bueno —es uno solo
+           para todo el negocio y no dice quién autorizó— sino porque la
+           pantalla lo acepta: si acá no se aceptara, en los negocios que
+           todavía lo usan el cajero vería «autorizado» y el servidor le diría
+           que no, sin entender por qué. */
+        const pinViejo = String(ajustes.void_pin ?? ajustes.voidPin ?? '').trim();
+        const esViejo = !!pinViejo && pin === pinViejo;
+        /* El mismo mensaje para «no existe» y para «existe pero no autoriza»:
+           decir cuál de las dos es le confirma a quien prueba PINes que
+           acertó uno. */
+        if (!esUsuario && !esViejo) return fail(c, 'PIN no autorizado', 401);
+      }
+    }
+
     const { data, error } = await db.from('cash_movements').insert({
       cash_session_id: id,
       type:            body.type,

@@ -798,7 +798,19 @@ users.patch('/:id/pin', async (c) => {
  * rol hecha en el navegador la salta cualquiera con las herramientas de
  * desarrollo, y esto abre la puerta a anular ventas.
  */
-const PUEDE_AUTORIZAR = ['owner', 'admin', 'gerente'] as const;
+/**
+ * QUIÉN AUTORIZA CON SU PIN: el dueño y el admin. El gerente NO.
+ *
+ * Estaba el gerente también, y es justo lo que vacía la traba: lo que se
+ * autoriza con este PIN —anular una venta, un descuento por encima del tope,
+ * una entrada o salida de la gaveta— es todo plata que sale sin pasar por una
+ * venta. Si lo puede autorizar el mismo turno que la maneja, el control deja
+ * de comparar dos manos distintas.
+ *
+ * Un gerente que de verdad tenga que autorizar se pone como admin, que es lo
+ * que esa función describe.
+ */
+const PUEDE_AUTORIZAR = ['owner', 'admin'] as const;
 
 users.post('/pin-authorize', async (c) => {
   try {
