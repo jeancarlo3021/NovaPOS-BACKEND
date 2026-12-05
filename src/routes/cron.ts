@@ -8,6 +8,17 @@ import { despacharPendientes } from './anuncios.js';
 // Pensadas para un cron externo (cron-job.org) que las llama cada 15 min.
 const cron = new Hono();
 
+/**
+ * ¿Es de madrugada en Costa Rica (1 a 5 a. m.)?
+ *
+ * Costa Rica no cambia de hora, así que UTC−6 todo el año y la cuenta es
+ * exacta sin librerías.
+ */
+function esMadrugadaCR(): boolean {
+  const h = (new Date().getUTCHours() + 24 - 6) % 24;
+  return h >= 1 && h < 5;
+}
+
 function authorized(c: any): boolean {
   // Recortamos espacios/saltos de línea (Vercel suele colar un \n al pegar el valor).
   const secret = (process.env.CRON_SECRET ?? '').trim();
@@ -65,10 +76,28 @@ const handler = async (c: any) => {
         nombre: 'cobros', minimoMs: 1_500,
         correr: async () => (await import('../services/paymentReminders.js')).enviarAvisosDeCobro(),
       },
-      {
+      /**
+       * LOS RESPALDOS, SOLO DE MADRUGADA.
+       *
+       * Tienen su propio trabajo (`/cron/respaldos`), pero quedan colgados acá
+       * como respaldo del respaldo: si ese cron no se configura, igual se
+       * hacen. Lo que cambió es CUÁNDO se intentan.
+       *
+       * Son DIARIOS y este trabajo corre cada cuarto de hora: se intentaban 96
+       * veces al día para hacer algo que se hace una. Y no es gratis —recorren
+       * todos los negocios comprobando si ya tienen el del día—, así que se
+       * llevaban casi todo el presupuesto y la lectura del correo se quedaba
+       * con migajas. Visto en producción: «respaldos se pasó de 17 s y se
+       * cortó», y correos, demos y cobros saltados.
+       *
+       * De 1 a 5 de la mañana hora de Costa Rica: a esa hora nadie está
+       * facturando, así que el correo puede esperar; y son dieciséis
+       * oportunidades, de sobra para que terminen aunque alguna se corte.
+       */
+      ...(esMadrugadaCR() ? [{
         nombre: 'respaldos', minimoMs: 3_000,
-        correr: async (ms) => (await import('../services/tenantBackup.js')).respaldoDiario({ presupuestoMs: ms }),
-      },
+        correr: async (ms: number) => (await import('../services/tenantBackup.js')).respaldoDiario({ presupuestoMs: ms }),
+      }] : []),
       {
         nombre: 'anuncios', minimoMs: 2_000,
         correr: async (ms) => (await import('./anuncios.js')).despacharPendientes(Math.min(ms, 8_000)),
@@ -114,6 +143,8 @@ cron.post('/anuncios', anunciosHandler);
 
 cron.get('/fetch-received-emails', handler);
 cron.post('/fetch-received-emails', handler);
+
+
 
 /**
  * FACTURAS PROGRAMADAS: las que se cobran todos los meses igual.
@@ -205,5 +236,21 @@ const respaldosHandler = async (c: any) => {
 };
 cron.get('/backups', respaldosHandler);
 cron.post('/backups', respaldosHandler);
+/**
+ * ALIAS EN ESPAÑOL, y el que hay que programar.
+ *
+ * Los respaldos ya tenían este trabajo propio, pero además iban colgados del de
+ * correos cada cuarto de hora, y ahí estaba el problema: recorren todos los
+ * negocios, se llevaban casi todo el presupuesto compartido y la lectura del
+ * buzón se quedaba con migajas. En producción quedó registrado «respaldos se
+ * pasó de 17 s y se cortó», con correos, demos y cobros saltados.
+ *
+ * Ahora colgados del de correos solo se intentan de madrugada (ver
+ * `esMadrugadaCR`), y lo correcto es programar ESTE una vez al día:
+ *
+ *     https://…/api/cron/respaldos?token=EL_SECRETO
+ */
+cron.get('/respaldos', respaldosHandler);
+cron.post('/respaldos', respaldosHandler);
 
 export default cron;
