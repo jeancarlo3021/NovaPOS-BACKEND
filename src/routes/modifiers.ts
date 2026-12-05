@@ -11,6 +11,16 @@ const GroupSchema = z.object({
   min_select: z.number().int().min(0).optional().default(0),
   max_select: z.number().int().min(1).optional().default(1),
   sort_order: z.number().int().optional().default(0),
+  /**
+   * Cómo se lee el precio de las opciones (migración 168).
+   *
+   *   'delta'  → suma al precio del plato: «+ queso ₡500».
+   *   'medida' → ES el precio de la línea: «shot ₡1.500», «botella ₡16.000».
+   *
+   * Lo segundo es cómo se vende en una barra, donde el mismo ron tiene cinco
+   * tamaños y cada uno su precio, no un recargo sobre otro.
+   */
+  price_mode: z.enum(['delta', 'medida']).optional().default('delta'),
   modifiers:  z.array(z.object({
     name:        z.string().min(1),
     price_delta: z.number().optional().default(0),
@@ -86,15 +96,23 @@ modifiers.put('/product/:productId', async (c) => {
       .delete().eq('tenant_id', tenantId).eq('product_id', productId);
 
     for (const g of groups) {
-      const { data: gRow, error: gErr } = await db.from('product_modifier_groups')
-        .insert({
-          tenant_id:  tenantId,
-          product_id: productId,
-          name:       g.name,
-          min_select: g.min_select,
-          max_select: g.max_select,
-          sort_order: g.sort_order,
-        }).select().single();
+      const base = {
+        tenant_id:  tenantId,
+        product_id: productId,
+        name:       g.name,
+        min_select: g.min_select,
+        max_select: g.max_select,
+        sort_order: g.sort_order,
+      };
+      let { data: gRow, error: gErr } = await db.from('product_modifier_groups')
+        .insert({ ...base, price_mode: g.price_mode ?? 'delta' }).select().single();
+      /* Sin la migración 168 no existe `price_mode`. El grupo se guarda igual:
+         quedaría como 'delta' —el precio suma en vez de reemplazar—, y eso lo
+         avisa la pantalla de medidas. Perder el menú entero sería peor. */
+      if (gErr && /price_mode/.test(gErr.message)) {
+        const retry = await db.from('product_modifier_groups').insert(base).select().single();
+        gRow = retry.data; gErr = retry.error;
+      }
       if (gErr) throw new Error(gErr.message);
 
       if (g.modifiers.length > 0) {

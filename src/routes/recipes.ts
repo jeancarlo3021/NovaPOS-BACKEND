@@ -68,6 +68,25 @@ const RecipeSchema = z.object({
    * el módulo no se pudiera empezar a usar hasta tenerlo todo cargado.
    */
   no_inventory: z.boolean().optional(),
+  /**
+   * LAS MEDIDAS DEL TRAGO: shot, 1/4, 1/2, botella… cada una con SU precio.
+   *
+   * En una barra el mismo ron se vende en cinco tamaños y no son recargos uno
+   * del otro: son cinco precios. Se guardan como un grupo de modificadores de
+   * una sola opción obligatoria con `price_mode = 'medida'`, así que llegan al
+   * tiquete y a la comanda por el camino que ya existía.
+   *
+   * Lista vacía = el plato no se vende por medidas (y se le borran las que
+   * tuviera, que es cómo se quitan).
+   */
+  medidas: z.array(z.object({
+    name:  z.string().min(1),
+    price: z.number().nonnegative(),
+    /** Cuánto se le descuenta a la botella. Opcional: sin esto hay precio pero
+     *  no control de existencias, que es como arranca casi todo el mundo. */
+    consume_qty:  z.number().nonnegative().optional().nullable(),
+    consume_unit: z.string().optional().nullable(),
+  })).optional(),
   category_id: z.string().uuid().optional().nullable(),
   iva_rate: z.number().min(0).max(100).optional().nullable(),
   cabys_code: z.string().optional().nullable(),
@@ -307,6 +326,80 @@ async function syncSellableProduct(
 }
 
 // POST / — crear receta.
+/**
+ * GUARDA LAS MEDIDAS del plato como su grupo de una sola opción.
+ *
+ * Reemplaza el grupo de medidas y NO toca los demás: un trago puede tener
+ * medidas y además extras («con hielo», «doble»), y guardar las medidas no
+ * puede borrarle los extras.
+ *
+ * El ingrediente de cada medida —cuánto le saca a la botella— se guarda con el
+ * mismo mecanismo que ya tenían los extras (`modifier_ingredients`), así que un
+ * shot descuenta sus onzas sin nada nuevo.
+ */
+const GRUPO_MEDIDAS = 'Medida';
+
+/** El precio que va al producto: el puesto a mano, o la medida más barata. */
+function precioDeLista(
+  explicito: number | null | undefined,
+  medidas?: Array<{ price: number }>,
+): number | null | undefined {
+  if (Number(explicito) > 0) return explicito;
+  if (!medidas?.length) return explicito;
+  return Math.min(...medidas.map(m => Number(m.price) || 0));
+}
+
+async function guardarMedidas(
+  tenantId: string, productId: string,
+  medidas: Array<{ name: string; price: number; consume_qty?: number | null; consume_unit?: string | null }>,
+): Promise<void> {
+  // Fuera el grupo de medidas anterior (sus opciones se van en cascada).
+  const { data: viejos } = await db.from('product_modifier_groups')
+    .select('id').eq('tenant_id', tenantId).eq('product_id', productId).eq('name', GRUPO_MEDIDAS);
+  for (const g of (viejos ?? []) as any[]) {
+    await db.from('product_modifier_groups').delete().eq('id', g.id).eq('tenant_id', tenantId);
+  }
+  if (medidas.length === 0) return;
+
+  const base = {
+    tenant_id: tenantId, product_id: productId, name: GRUPO_MEDIDAS,
+    min_select: 1,          // obligatoria: un trago sin tamaño no tiene precio
+    max_select: 1,          // una sola
+    sort_order: -1,         // primero: es lo primero que se pregunta en la barra
+  };
+  let { data: gRow, error: gErr } = await db.from('product_modifier_groups')
+    .insert({ ...base, price_mode: 'medida' }).select('id').single();
+  /* Sin la migración 168 el grupo entra como 'delta' y los precios sumarían en
+     vez de reemplazar. Mejor no guardar nada que cobrar mal. */
+  if (gErr && /price_mode/.test(gErr.message)) {
+    throw new Error('Las medidas necesitan la migración 168 (price_mode). Correla antes de usarlas.');
+  }
+  if (gErr) throw new Error(gErr.message);
+
+  const rows = medidas.map((m, i) => ({
+    group_id: (gRow as any).id, name: m.name.trim(),
+    price_delta: m.price,      // en modo 'medida' esto ES el precio, no un recargo
+    sort_order: i,
+  }));
+  const { data: opts, error: oErr } = await db.from('product_modifiers').insert(rows).select('id, name');
+  if (oErr) throw new Error(oErr.message);
+
+  // Lo que cada medida le saca a la botella. En su propio try: sin la migración
+  // 84 las medidas igual se venden, solo que sin descontar existencias.
+  try {
+    const ings = medidas.flatMap((m, i) => {
+      const q = Number(m.consume_qty ?? 0);
+      if (!(q > 0)) return [];
+      const o = (opts ?? [])[i] as any;
+      if (!o?.id) return [];
+      return [{ tenant_id: tenantId, modifier_id: o.id, type: 'product',
+                product_id: null, sub_recipe_id: null,
+                quantity: q, unit_code: m.consume_unit || null, waste_pct: 0 }];
+    });
+    if (ings.length) await db.from('modifier_ingredients').insert(ings);
+  } catch (e: any) { console.warn('[recetas] consumo de medidas no guardado:', e?.message); }
+}
+
 recipes.post('/', async (c) => {
   try {
     const tenantId = c.get('tenantId');
@@ -314,7 +407,7 @@ recipes.post('/', async (c) => {
     if (!parsed.success) return fail(c, parsed.error.errors[0]?.message ?? 'Datos inválidos', 422);
     // Los campos del PLATO no son columnas de `recipes`: se usan para armar el
     // producto vendible y no deben viajar al insert.
-    const { ingredients, sells, sale_price, no_inventory, category_id, iva_rate, cabys_code, ...rec } = parsed.data;
+    const { ingredients, sells, sale_price, no_inventory, category_id, iva_rate, cabys_code, medidas, ...rec } = parsed.data;
     const { data, error } = await db.from('recipes').insert({ ...rec, tenant_id: tenantId }).select().single();
     if (error) throw new Error(error.message);
     const id = (data as any).id;
@@ -324,7 +417,10 @@ recipes.post('/', async (c) => {
       const { costs } = await computeCosts(tenantId);
       const productId = await syncSellableProduct(
         tenantId, id,
-        { ...rec, sale_price, no_inventory, category_id, iva_rate, cabys_code },
+        /* Con medidas, el precio del producto es el de la más barata: es lo que
+           se ve en la carta («desde ₡1.500») y lo que cobra cualquier pantalla
+           que no pregunte la medida. */
+        { ...rec, sale_price: precioDeLista(sale_price, medidas), no_inventory, category_id, iva_rate, cabys_code },
         rec.product_id ?? null,
         costs.get(id)?.perYield ?? 0,
       );
@@ -332,6 +428,7 @@ recipes.post('/', async (c) => {
         await db.from('recipes').update({ product_id: productId }).eq('id', id).eq('tenant_id', tenantId);
         (data as any).product_id = productId;
       }
+      if (productId && medidas) await guardarMedidas(tenantId, productId, medidas);
     }
     return ok(c, data, 201);
   } catch (err: any) { return fail(c, err.message, 500); }
@@ -344,7 +441,7 @@ recipes.put('/:id', async (c) => {
     const { id } = c.req.param();
     const parsed = RecipeSchema.safeParse(await c.req.json());
     if (!parsed.success) return fail(c, parsed.error.errors[0]?.message ?? 'Datos inválidos', 422);
-    const { ingredients, sells, sale_price, no_inventory, category_id, iva_rate, cabys_code, ...rec } = parsed.data;
+    const { ingredients, sells, sale_price, no_inventory, category_id, iva_rate, cabys_code, medidas, ...rec } = parsed.data;
     const { data, error } = await db.from('recipes')
       .update({ ...rec, updated_at: new Date().toISOString() }).eq('id', id).eq('tenant_id', tenantId).select().single();
     if (error) throw new Error(error.message);
@@ -356,7 +453,10 @@ recipes.put('/:id', async (c) => {
       const { costs } = await computeCosts(tenantId);
       const productId = await syncSellableProduct(
         tenantId, id,
-        { ...rec, sale_price, no_inventory, category_id, iva_rate, cabys_code },
+        /* Con medidas, el precio del producto es el de la más barata: es lo que
+           se ve en la carta («desde ₡1.500») y lo que cobra cualquier pantalla
+           que no pregunte la medida. */
+        { ...rec, sale_price: precioDeLista(sale_price, medidas), no_inventory, category_id, iva_rate, cabys_code },
         (data as any).product_id ?? null,
         costs.get(id)?.perYield ?? 0,
       );
@@ -364,6 +464,7 @@ recipes.put('/:id', async (c) => {
         await db.from('recipes').update({ product_id: productId }).eq('id', id).eq('tenant_id', tenantId);
         (data as any).product_id = productId;
       }
+      if (productId && medidas) await guardarMedidas(tenantId, productId, medidas);
     }
     return ok(c, data);
   } catch (err: any) { return fail(c, err.message, 500); }
