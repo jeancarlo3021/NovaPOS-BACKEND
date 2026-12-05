@@ -6280,6 +6280,115 @@ admin.post('/fe-reemit/:id', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+// POST /fe-document-type/:id — CAMBIA el tipo de comprobante (tiquete ⇄ factura).
+//
+// El caso real: el cajero cobró como TIQUETE y el cliente necesitaba FACTURA para
+// deducir el gasto (o al revés). Antes había que rehacer la venta.
+//
+// ── Por qué esto no se puede hacer siempre ────────────────────────────────────
+// El tipo de documento va GRABADO en la clave de 50 dígitos (posiciones 29-30:
+// 01 factura, 04 tiquete). O sea que no es un campo nuestro que se corrige: es
+// parte de la identidad del comprobante ante Hacienda. Cambiarlo en un documento
+// que Hacienda YA ACEPTÓ dejaría nuestra base diciendo «factura» y la clave
+// declarada diciendo «tiquete»: dos verdades distintas del mismo documento, que
+// es exactamente lo que no debe pasar en una contabilidad.
+//
+// Así que solo se deja cambiar cuando el documento todavía NO vive en Hacienda:
+// cuando falló (`error`/`rechazado`) o cuando nunca llegó a tener clave. Si ya
+// está aceptado, el camino es el que manda la ley: nota de crédito de anulación
+// y volver a emitir con el tipo correcto, y eso ya está en la bitácora.
+//
+// Después del cambio hay que RE-EMITIR: el consecutivo es por tipo (serie 01
+// aparte de la serie 04), y `emitInvoiceCore` lo saca del tipo que tenga la
+// factura en ese momento. No se emite acá para que el admin vea el número que le
+// va a tocar antes de mandarlo.
+admin.post('/fe-document-type/:id', async (c) => {
+  if (!isAdminRole(c)) return fail(c, 'forbidden', 403);
+  try {
+    const { id } = c.req.param();
+    const b = await c.req.json().catch(() => ({} as any));
+    const destino = String(b?.document_type ?? '').trim();
+    if (destino !== 'tiquete_electronico' && destino !== 'factura_electronica') {
+      return fail(c, 'El tipo debe ser tiquete_electronico o factura_electronica.', 422);
+    }
+
+    const { data: inv, error: eInv } = await db.from('invoices')
+      .select('id, tenant_id, invoice_number, document_type, fe_clave, fe_status, fe_nc_clave, customer_id, customer_name')
+      .eq('id', id).maybeSingle();
+    if (eInv) throw new Error(eInv.message);
+    if (!inv) return fail(c, 'Factura no encontrada', 404);
+
+    const actual = String((inv as any).document_type ?? '');
+    if (actual === destino) {
+      return ok(c, { sin_cambio: true, document_type: actual });
+    }
+    if (actual === 'nota_credito' || actual === 'nota_debito') {
+      return fail(c, 'Una nota de crédito o débito no cambia de tipo: corrige a su documento original.', 422);
+    }
+    if ((inv as any).fe_nc_clave) {
+      return fail(c, 'Esta factura ya tiene nota de crédito: no se le cambia el tipo.', 409);
+    }
+
+    // ¿Vive el documento en Hacienda? Si tiene clave y NO está rechazado, sí.
+    const est = String((inv as any).fe_status ?? '').toLowerCase();
+    const rechazado = est === 'error' || est === 'rejected' || est.includes('rechaz');
+    if ((inv as any).fe_clave && !rechazado) {
+      return fail(c,
+        'Este comprobante ya está en Hacienda con su clave, y el tipo va grabado dentro de la clave. '
+        + 'Para cambiarlo hay que emitirle la NOTA DE CRÉDITO de anulación y volver a emitir con el tipo correcto.',
+        409);
+    }
+
+    const { error: eUpd } = await db.from('invoices')
+      .update({ document_type: destino, updated_at: new Date().toISOString() })
+      .eq('id', id);
+    if (eUpd) throw new Error(eUpd.message);
+
+    // Queda registrado QUIÉN lo cambió. Es un dato fiscal: no puede cambiar sin
+    // dejar rastro, aunque el cambio sea correcto.
+    try {
+      await db.from('user_activity_log').insert({
+        tenant_id: (inv as any).tenant_id, user_id: c.get('userId'),
+        action: 'fe_tipo_documento_cambiado',
+        details: {
+          invoice_id: id, invoice_number: (inv as any).invoice_number,
+          de: actual, a: destino, fe_status_previo: (inv as any).fe_status ?? null,
+        },
+      });
+    } catch { /* el registro es deseable, no obligatorio */ }
+
+    /**
+     * El aviso de la cédula.
+     *
+     * La Factura Electrónica (01) exige receptor identificado; el tiquete (04) no.
+     * `emitInvoiceCore` ya lo rechaza al emitir, pero enterarse ahí es tarde: el
+     * admin cambió el tipo creyendo que ya está. Mejor decirlo acá, con el paso
+     * que falta.
+     */
+    let aviso: string | null = null;
+    if (destino === 'factura_electronica') {
+      let conCedula = false;
+      if ((inv as any).customer_id) {
+        const { data: cust } = await db.from('customers')
+          .select('identification, identification_type').eq('id', (inv as any).customer_id).maybeSingle();
+        conCedula = !!((cust as any)?.identification && (cust as any)?.identification_type);
+      }
+      if (!conCedula) {
+        aviso = 'La Factura Electrónica necesita un cliente con cédula. Esta venta '
+          + ((inv as any).customer_id ? 'tiene un cliente SIN identificación' : 'no tiene cliente registrado')
+          + ', así que Hacienda la va a rechazar: asignale la cédula al cliente antes de re-emitir.';
+      }
+    }
+
+    return ok(c, {
+      document_type: destino, de: actual,
+      invoice_number: (inv as any).invoice_number ?? null,
+      aviso,
+      siguiente_paso: 'Re-emitir para que tome el consecutivo de la serie nueva.',
+    });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
 // GET /fe-next-consecutivo/:id — qué consecutivo le tocaría a ESTA factura.
 //
 // Es lo que se le muestra al admin antes de re-emitir: el número que el sistema
