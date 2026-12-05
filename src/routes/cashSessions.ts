@@ -262,6 +262,22 @@ cashSessions.get('/:id/invoices', async (c) => {
       return ok(c, { invoices: ligadas, source: 'session', session_id: id });
     }
 
+    /**
+     * EL CIERRE ES POR SESIÓN, NO POR HORA.
+     *
+     * La ventana de tiempo existía porque hay ventas que llegan sin caja
+     * —las offline, las de antes de que existiera el vínculo—. Pero usar la
+     * hora para decidir qué entra al arqueo es frágil por diseño: depende de
+     * dos relojes que no coinciden, del reloj de la tablet, y de los turnos
+     * encimados de dos cajeros.
+     *
+     * Así que la ventana deja de ser el criterio y pasa a ser una REPARACIÓN:
+     * las huérfanas que caen en el turno se le AMARRAN a la sesión, y después
+     * el cierre se arma leyendo la sesión, como todo lo demás. Una venta que se
+     * amarró hoy ya no depende de la hora nunca más, ni acá ni en el cierre del
+     * día ni en el reporte.
+     */
+
     /* Sin facturas ligadas: se busca por ventana de tiempo. Se excluye lo que ya
        pertenece a OTRA caja, para no contar dos veces la misma venta.
 
@@ -328,6 +344,22 @@ cashSessions.get('/:id/invoices', async (c) => {
       if (owner && i.cashier_id && i.cashier_id !== owner) return false;
       return true;
     });
+
+    /* Se les pone la caja: de acá en adelante son de esta sesión y el cierre
+       las encuentra sin mirar el reloj. Si el amarre falla, el cierre sigue
+       saliendo con lo que la ventana encontró —vale más un arqueo completo que
+       un amarre perfecto—. */
+    const porAmarrar = candidatas.filter((i: any) => !i.cash_session_id).map((i: any) => i.id);
+    if (porAmarrar.length > 0) {
+      for (let i = 0; i < porAmarrar.length; i += 100) {
+        const tanda = porAmarrar.slice(i, i + 100);
+        const { error: eAmarre } = await db.from('invoices')
+          .update({ cash_session_id: id })
+          .in('id', tanda).eq('tenant_id', tenantId).is('cash_session_id', null);
+        if (eAmarre) { console.warn('[caja] no se pudieron amarrar ventas al turno:', eAmarre.message); break; }
+      }
+      for (const i of candidatas) if (!i.cash_session_id) i.cash_session_id = id;
+    }
 
     await marcarReparto(tenantId, candidatas);
     return ok(c, {
