@@ -2744,6 +2744,22 @@ hacienda.post('/received/upload', async (c) => {
     let lm: RegExpExecArray | null;
     while ((lm = lineRe.exec(xml)) !== null) {
       const l = lm[1];
+      /**
+       * EL IMPUESTO DE LA LÍNEA, APARTE.
+       *
+       * Antes solo se guardaban el precio unitario y `MontoTotalLinea`. El
+       * problema es que esos dos no son comparables: el precio es NETO y el
+       * total de línea lleva el impuesto adentro. Quien después quisiera saber
+       * cuánto costó de verdad el producto tenía que adivinarlo, y la pantalla
+       * de recepción lo adivinaba mal —al no cuadrar `precio × cantidad` con el
+       * total, se caía a `total ÷ cantidad` y el costo entraba CON IVA sin que
+       * nadie lo hubiera pedido, pero solo en las líneas gravadas—.
+       *
+       * Con el subtotal y el impuesto guardados por separado, el costo se puede
+       * decidir: neto, o neto más IVA. Es una decisión del negocio —si recupera
+       * el IVA o no— y ahora se puede tomar en vez de heredarla de un redondeo.
+       */
+      const imp = (l.match(/<Impuesto>([\s\S]*?)<\/Impuesto>/i) ?? [])[1] ?? '';
       items.push({
         detail: tag(l, 'Detalle'),
         quantity: Number(tag(l, 'Cantidad') || 0) || 0,
@@ -2751,6 +2767,12 @@ hacienda.post('/received/upload', async (c) => {
         cabys: tag(l, 'CodigoCABYS') || tag(l, 'Codigo') || null,
         unit_price: Number(tag(l, 'PrecioUnitario') || 0) || 0,
         total: Number(tag(l, 'MontoTotalLinea') || tag(l, 'SubTotal') || tag(l, 'MontoTotal') || 0) || 0,
+        /** Base gravable de la línea, SIN impuesto y ya con descuentos. */
+        subtotal: Number(tag(l, 'SubTotal') || 0) || 0,
+        /** Impuesto de la línea en colones. `ImpuestoNeto` descuenta exoneraciones. */
+        iva_amount: Number(tag(l, 'ImpuestoNeto') || (imp ? tag(imp, 'Monto') : '') || 0) || 0,
+        /** Tarifa en porcentaje (13, 4, 2, 1, 0). */
+        iva_rate: Number(imp ? tag(imp, 'Tarifa') : 0) || 0,
       });
     }
 
