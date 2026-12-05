@@ -101,6 +101,16 @@ const BillSchema = z.object({
   responsible_name: z.string().optional().nullable(),
   waiter_name:      z.string().optional().nullable(),
   is_delivery:      z.boolean().optional(),
+  /**
+   * El nombre que ESTA CUENTA le pone a la mesa, mientras está abierta.
+   *
+   * Sirve para lo que pasa todas las noches: la mesa 4 es «los de la
+   * despedida», o «Juan», o «terraza 2» porque juntaron sillas. El nombre vive
+   * en la CUENTA y no en el mapa, así que al cobrarla —o al anularla— la mesa
+   * vuelve a llamarse como se llama, sin que nadie tenga que acordarse de
+   * devolverle el nombre.
+   */
+  table_label:      z.string().optional().nullable(),
   color:            z.string(),
 });
 
@@ -136,6 +146,7 @@ function rowToBill(o: any) {
     responsible_name: o.responsible_name ?? undefined,
     waiter_name: o.waiter_name ?? undefined,
     is_delivery: !!o.is_delivery,
+    table_label: o.table_label ?? undefined,
     color: o.color ?? '#3b82f6',
   };
 }
@@ -179,6 +190,7 @@ tableOrders.put('/bills/:id', async (c) => {
       responsible_name: b.responsible_name ?? null,
       waiter_name: b.waiter_name ?? null,
       is_delivery: !!b.is_delivery,
+      table_label: (b.table_label ?? '').toString().trim() || null,
       color: b.color,
       opened_at: b.opened_at ?? new Date().toISOString(),
       closed_at: b.closed_at ?? null,
