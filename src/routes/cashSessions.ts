@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { db } from '../db/client.js';
 import { ok, fail } from '../utils/response.js';
 import { endOfDay } from '../utils/dateRange.js';
-import { armarCierre } from '../services/cierreArmado.js';
+import { armarCierre, diferenciaGuardada } from '../services/cierreArmado.js';
 
 const cashSessions = new Hono<{ Variables: { userId: string; tenantId: string; role: string } }>();
 
@@ -431,6 +431,57 @@ cashSessions.get('/:id/invoices', async (c) => {
       session_id: id,
       window: { from: desde, to: hasta },
     });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
+/**
+ * LAS ÚLTIMAS CAJAS CERRADAS, PARA PODER REIMPRIMIR SU CIERRE.
+ *
+ * GET /cerradas?limite=N
+ *
+ * El arqueo se reimprimía solo desde Reportes → Cajas, y al cajero —que es
+ * quien pierde el papel— esa pantalla no se le abre: en un restaurante vive en
+ * el mapa de mesas y nada más. Así que el cierre existía, estaba guardado, y
+ * seguía sin poderse volver a sacar desde donde se necesita.
+ *
+ * Devuelve lo justo para escoger un turno de una lista —quién, cuándo, cuánto
+ * y si quedó descuadrado—; el arqueo completo lo trae `/:id/cierre`. Se declara
+ * ANTES de las rutas `/:id/...` porque `cerradas` también calzaría como un id.
+ */
+cashSessions.get('/cerradas', async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    const limite = Math.min(Math.max(Number(c.req.query('limite') ?? 20) || 20, 1), 60);
+
+    const COLS = 'id, user_id, opening_date, closing_date, closing_amount, notes';
+    const { data, error } = await db.from('cash_sessions')
+      .select(COLS)
+      .eq('tenant_id', tenantId).eq('status', 'closed')
+      .order('closing_date', { ascending: false })
+      .limit(limite);
+    if (error) throw new Error(error.message);
+    const filas = (data ?? []) as any[];
+
+    // Nombre del cajero, igual que en el reporte: un turno sin nombre no se
+    // puede escoger de una lista de cinco turnos del mismo día.
+    const nombrePorUsuario = new Map<string, string>();
+    const ids = [...new Set(filas.map(s => s.user_id).filter(Boolean))];
+    if (ids.length) {
+      const { data: us } = await db.from('users').select('id, full_name, email').in('id', ids as string[]);
+      for (const u of (us ?? []) as any[]) nombrePorUsuario.set(u.id, u.full_name || u.email || '');
+    }
+
+    return ok(c, filas.map(s => ({
+      id: s.id,
+      cashier_name: nombrePorUsuario.get(s.user_id) ?? '',
+      opened_at: s.opening_date,
+      closed_at: s.closing_date,
+      closing_amount: Number(s.closing_amount ?? 0),
+      /* La diferencia sale de la nota del cierre (`desgloseGuardado`), que la
+         tienen también las cajas viejas sin `cierre_detalle`. null = no se
+         guardó; no es lo mismo que cero. */
+      difference: diferenciaGuardada(s.notes),
+    })));
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
