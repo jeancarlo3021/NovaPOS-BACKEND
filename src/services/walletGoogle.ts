@@ -186,6 +186,8 @@ export interface ProgramaWallet {
        para el negocio que se llama distinto de como quiere que lo lean en el
        teléfono. */
     wallet_negocio?: string | null; wallet_programa?: string | null;
+    /* Dónde queda el local, para el aviso de cercanía. */
+    wallet_lat?: number | null; wallet_lng?: number | null;
   } | null;
 }
 
@@ -233,6 +235,23 @@ export function clasePrograma(p: ProgramaWallet, negocio: string): Record<string
       sourceUri: { uri: p.design.imagen_url },
       contentDescription: { defaultValue: { language: 'es-CR', value: p.name } },
     };
+  }
+
+  /**
+   * EL AVISO DE CERCANÍA: la tarjeta le aparece sola al que pasa cerca.
+   *
+   * ⚠️ El radio NO se elige. Google recibe el punto y nada más; cuándo
+   * considera que alguien está «cerca» lo decide él, y no hay campo para
+   * pedirle 5 km ni ninguna otra distancia. Prometer un radio en la pantalla
+   * sería prometer algo que no controlamos.
+   *
+   * Google admite hasta 10 ubicaciones por clase. Hoy se manda una —el
+   * local—; cuando haya sucursales, acá van.
+   */
+  const lat = Number(p.design?.wallet_lat);
+  const lng = Number(p.design?.wallet_lng);
+  if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0)) {
+    clase.locations = [{ latitude: lat, longitude: lng }];
   }
 
   const meta = p.mode === 'sellos' ? p.stamps_goal : p.points_goal;
@@ -298,6 +317,31 @@ function dominiosPermitidos(): string[] {
     } catch { /* una entrada mal escrita no puede tumbar el enlace */ }
   }
   return [...out];
+}
+
+/**
+ * Un mensaje dentro de la tarjeta de UNA persona, con notificación.
+ *
+ * Google permite 3 mensajes con notificación cada 24 horas por tarjeta y
+ * devuelve `QuotaExceededException` al pasarse. Por eso el que llama tiene
+ * que poder enterarse del fallo sin que se le caiga lo demás: esto devuelve
+ * el motivo en vez de tirar.
+ *
+ * Si la tarjeta no está en ninguna billetera, Google guarda el mensaje igual
+ * y aparece el día que la guarden. No es un error.
+ */
+export async function mensajeATarjeta(
+  objetoId: string, titulo: string, cuerpo: string,
+): Promise<{ enviado: boolean; error?: string }> {
+  try {
+    await api(`/loyaltyObject/${encodeURIComponent(objetoId)}/addMessage`, {
+      method: 'POST',
+      body: JSON.stringify({ message: { header: titulo, body: cuerpo, id: `m-${Date.now()}` } }),
+    });
+    return { enviado: true };
+  } catch (e: any) {
+    return { enviado: false, error: e?.message ?? 'Google no respondió' };
+  }
 }
 
 /** El enlace «Guardar en Google Wallet» de una tarjeta. */

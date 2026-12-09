@@ -214,6 +214,27 @@ const cobrosHandler = async (c: any) => {
     return fail(c, err?.message ?? 'Error al enviar los avisos de cobro', 500);
   }
 };
+// El regalo de cumpleaños de la tarjeta de puntos. Una vez al día basta: el
+// cumpleaños dura 24 horas y el candado del año evita regalar dos veces.
+// `?debug=1` dice a quién le tocaría hoy sin regalar nada; `?fecha=AAAA-MM-DD`
+// mira otro día.
+const cumpleHandler = async (c: any) => {
+  if (!authorized(c)) return fail(c, 'No autorizado', 401);
+  try {
+    const { regalarCumpleanos } = await import('../services/cumpleanos.js');
+    const res = await regalarCumpleanos({
+      dryRun: c.req.query('debug') === '1',
+      // `?fecha=2026-09-10` ve a quién le tocaría ese día, sin esperarlo.
+      fecha: c.req.query('fecha'),
+    });
+    return ok(c, { ok: true, simulacion: c.req.query('debug') === '1', ...res });
+  } catch (err: any) {
+    return fail(c, err?.message ?? 'Error al repartir los regalos de cumpleaños', 500);
+  }
+};
+cron.get('/cumpleanos', cumpleHandler);
+cron.post('/cumpleanos', cumpleHandler);
+
 cron.get('/payment-reminders', cobrosHandler);
 cron.post('/payment-reminders', cobrosHandler);
 
