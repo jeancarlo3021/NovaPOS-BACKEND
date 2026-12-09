@@ -33,10 +33,36 @@ import crypto from 'crypto';
 
 /** Lo que hay que poner en el `.env` del servidor. Nada vive en la base. */
 const ISSUER_ID = process.env.GOOGLE_WALLET_ISSUER_ID ?? '';
-const SA_EMAIL = process.env.GOOGLE_WALLET_SA_EMAIL ?? '';
-/* La llave privada del JSON de la cuenta de servicio. En un `.env` los saltos
-   de línea viajan como «\n» literales, así que se devuelven a su forma. */
-const SA_KEY = (process.env.GOOGLE_WALLET_SA_KEY ?? '').replace(/\\n/g, '\n');
+const SA_EMAIL = (process.env.GOOGLE_WALLET_SA_EMAIL ?? '').trim();
+
+/**
+ * La llave privada del JSON de la cuenta de servicio, venga como venga.
+ *
+ * Es el valor que más veces se pega mal, y cada forma falla igual de mudo —
+ * `error:1E08010C:DECODER routines::unsupported`, que no nombra la variable
+ * ni dice qué tiene de malo—. Así que se normalizan las tres formas que de
+ * verdad aparecen:
+ *
+ *  · En un `.env` los saltos viajan como «\n» literales.
+ *  · Al pegarla en un panel web (Vercel, Railway) suele quedar envuelta en
+ *    comillas, que son del JSON y no de la llave.
+ *  · Y a veces llega con espacios al final de cada línea, que rompen el
+ *    base64 del cuerpo.
+ */
+function llavePrivada(): string {
+  let k = (process.env.GOOGLE_WALLET_SA_KEY ?? '').trim();
+  if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
+    k = k.slice(1, -1);
+  }
+  return k.replace(/\\n/g, '\n').split('\n').map(l => l.trim()).join('\n').trim();
+}
+const SA_KEY = llavePrivada();
+
+/** ¿La llave se puede leer? Si no, firmar va a fallar en cada llamada. */
+function llaveLegible(): boolean {
+  if (!SA_KEY) return false;
+  try { crypto.createPrivateKey(SA_KEY); return true; } catch { return false; }
+}
 /* Se pone en true el día que llega el correo de «acceso de publicación
    concedido». Hasta entonces, las clases quedan en revisión y funcionan solo
    para las cuentas de prueba, que es exactamente lo que hace falta. */
@@ -63,6 +89,13 @@ export function estadoWallet(): EstadoWallet {
   if (!ISSUER_ID) falta.push('GOOGLE_WALLET_ISSUER_ID (el número de emisor de Google Wallet Console)');
   if (!SA_EMAIL) falta.push('GOOGLE_WALLET_SA_EMAIL (el client_email del JSON de la cuenta de servicio)');
   if (!SA_KEY) falta.push('GOOGLE_WALLET_SA_KEY (el private_key del mismo JSON)');
+  /* Estar puesta no es estar bien: una llave que no se puede leer deja todas
+     las llamadas en un error de criptografía que no nombra la variable. Vale
+     más decirlo acá, que es donde alguien está parado frente al `.env`. */
+  else if (!llaveLegible()) {
+    falta.push('GOOGLE_WALLET_SA_KEY está puesta pero no se puede leer: tiene que ir completa, '
+      + 'desde «-----BEGIN PRIVATE KEY-----» hasta «-----END PRIVATE KEY-----», sin comillas alrededor');
+  }
   return { configurado: falta.length === 0, falta, issuer: ISSUER_ID || null };
 }
 
