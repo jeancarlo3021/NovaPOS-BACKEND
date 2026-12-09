@@ -894,6 +894,45 @@ puntosPublico.post('/alta/:slug', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+/**
+ * POST /tarjeta/alta/:slug/buscar — «ya tengo tarjeta».
+ *
+ * Con la tarjeta en la billetera, el cliente nunca vuelve a ver su código: si
+ * cambia de teléfono, o la borra sin querer, no tiene con qué recuperarla. El
+ * correo es lo único que sí recuerda, y es justo lo que ya le pedimos al
+ * darle de alta.
+ *
+ * NO crea nada. Si el correo no tiene tarjeta, lo dice y el cliente vuelve al
+ * formulario de siempre: darle una tarjeta nueva acá sería borrarle los
+ * sellos a quien vino a buscarlos.
+ */
+puntosPublico.post('/alta/:slug/buscar', async (c) => {
+  try {
+    const { data: prog } = await db.from('loyalty_programs')
+      .select('*').eq('public_slug', c.req.param('slug')).eq('is_active', true).maybeSingle();
+    if (!prog) return fail(c, 'Este programa no existe o ya no está activo.', 404);
+
+    const b = await c.req.json().catch(() => ({} as any));
+    const correo = String(b?.holder_email ?? '').trim().toLowerCase().slice(0, 160);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(correo)) return fail(c, 'Escribí tu correo.', 400);
+
+    const { data: card, error } = await db.from('loyalty_cards')
+      .select('*').eq('program_id', (prog as any).id).eq('is_active', true)
+      .ilike('holder_email', correo).maybeSingle();
+    /* Sin la columna del correo (migración 169) no hay por dónde buscar, y
+       decirlo es más honesto que un «no existe» que manda al cliente a sacar
+       una tarjeta repetida. */
+    if (error && /holder_email/.test(error.message ?? '')) {
+      return fail(c, 'Todavía no se puede buscar por correo. Pedile tu código en la caja.', 409);
+    }
+    if (!card) return fail(c, 'No hay ninguna tarjeta con ese correo.', 404);
+
+    const { data: t } = await db.from('tenants')
+      .select('name').eq('id', (prog as any).tenant_id).maybeSingle();
+    return ok(c, { ...paraElCliente(prog, card, String((t as any)?.name ?? '')), ya_tenia: true });
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
 // ── EL TAG DEL MOSTRADOR ──────────────────────────────────────────────────
 
 /**

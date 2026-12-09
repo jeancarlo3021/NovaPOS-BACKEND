@@ -257,13 +257,34 @@ export function enlaceGuardar(objeto: Record<string, any>): string {
  */
 export async function asegurarClase(p: ProgramaWallet, negocio: string): Promise<string> {
   const cuerpo = clasePrograma(p, negocio);
+
+  /**
+   * `APPROVED` no se puede poner a mano, ni teniendo el acceso concedido.
+   *
+   * Google rechaza el salto directo con «Invalid review status "APPROVED".
+   * Use "UNDER_REVIEW" instead»: la aprobación la da él, no nosotros. Y como
+   * la da sola en cuanto el emisor tiene el acceso de publicación, mandarla
+   * en revisión termina igual de aprobada.
+   *
+   * Por eso el rechazo no es un error que valga la pena mostrarle a nadie: se
+   * reintenta con el estado que Google sí acepta.
+   */
+  const mandar = async (c: Record<string, any>) => {
+    try {
+      await api('/loyaltyClass', { method: 'POST', body: JSON.stringify(c) });
+    } catch (e: any) {
+      if (e?.status !== 409) throw e;
+      await api(`/loyaltyClass/${encodeURIComponent(c.id)}`, {
+        method: 'PUT', body: JSON.stringify(c),
+      });
+    }
+  };
+
   try {
-    await api('/loyaltyClass', { method: 'POST', body: JSON.stringify(cuerpo) });
+    await mandar(cuerpo);
   } catch (e: any) {
-    if (e?.status !== 409) throw e;
-    await api(`/loyaltyClass/${encodeURIComponent(cuerpo.id)}`, {
-      method: 'PUT', body: JSON.stringify(cuerpo),
-    });
+    if (cuerpo.reviewStatus !== 'APPROVED' || !/review status/i.test(e?.message ?? '')) throw e;
+    await mandar({ ...cuerpo, reviewStatus: 'UNDER_REVIEW' });
   }
   return cuerpo.id;
 }
