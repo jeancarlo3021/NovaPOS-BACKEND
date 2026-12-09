@@ -235,6 +235,31 @@ export function objetoTarjeta(
   };
 }
 
+/**
+ * Los dominios desde los que se puede guardar, sacados de `FRONTEND_URL`.
+ *
+ * Google marca `origins` como OBLIGATORIO en el JWT. Sin él, el botón
+ * «Añadir» se dibuja y la tarjeta se ve bien, pero al tocarlo no pasa
+ * absolutamente nada: no hay error, no hay aviso, simplemente no guarda.
+ *
+ * Se mandan las dos formas —con esquema y sin él— porque la documentación de
+ * Google usa una en la tabla y la otra en los ejemplos, y una lista de más no
+ * cuesta nada.
+ */
+function dominiosPermitidos(): string[] {
+  const urls = String(process.env.FRONTEND_URL ?? '').split(',')
+    .map(u => u.trim()).filter(Boolean);
+  const out = new Set<string>();
+  for (const u of urls) {
+    try {
+      const { origin, hostname } = new URL(u);
+      out.add(origin);
+      out.add(hostname);
+    } catch { /* una entrada mal escrita no puede tumbar el enlace */ }
+  }
+  return [...out];
+}
+
 /** El enlace «Guardar en Google Wallet» de una tarjeta. */
 export function enlaceGuardar(objeto: Record<string, any>): string {
   const ahora = Math.floor(Date.now() / 1000);
@@ -243,6 +268,7 @@ export function enlaceGuardar(objeto: Record<string, any>): string {
     aud: 'google',
     typ: 'savetowallet',
     iat: ahora,
+    origins: dominiosPermitidos(),
     payload: { loyaltyObjects: [objeto] },
   });
   return `https://pay.google.com/gp/v/save/${jwt}`;
