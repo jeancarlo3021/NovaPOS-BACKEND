@@ -150,6 +150,39 @@ puntos.get('/programa', async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+/**
+ * Reenvía la plantilla a Google al guardar el programa.
+ *
+ * Lo que el negocio cambia acá —el logo, el color, el premio— es exactamente
+ * lo que se ve en la tarjeta que el cliente ya tiene en el teléfono. Dejarlo
+ * para un segundo botón significa que casi siempre quedan distintos: nadie
+ * guarda un color y después se acuerda de «enviar la plantilla».
+ *
+ * NUNCA tumba el guardado. El programa ya quedó en la base cuando esto corre,
+ * y que Google esté caído no puede hacerle creer al negocio que su cambio no
+ * se guardó. Si falla, se devuelve el motivo y la pantalla lo cuenta aparte,
+ * con el botón de reenviar a mano al lado.
+ */
+async function sincronizarWallet(tenantId: string, prog: any): Promise<{
+  enviada: boolean; error?: string;
+}> {
+  try {
+    const { estadoWallet, asegurarClase } = await import('../services/walletGoogle.js');
+    if (!estadoWallet().configurado) return { enviada: false };
+
+    const { data: t } = await db.from('tenants').select('name').eq('id', tenantId).maybeSingle();
+    const claseId = await asegurarClase(prog, String((t as any)?.name ?? ''));
+    await db.from('loyalty_programs').update({
+      wallet_google_class_id: claseId,
+      wallet_google_synced_at: new Date().toISOString(),
+    }).eq('id', prog.id).then(() => {}, () => {});
+    return { enviada: true };
+  } catch (e: any) {
+    console.warn('[wallet] no se pudo reenviar la plantilla al guardar:', e?.message);
+    return { enviada: false, error: e?.message ?? 'Google no respondió' };
+  }
+}
+
 // ── PUT /programa — crear o cambiar ───────────────────────────────────────
 puntos.put('/programa', async (c) => {
   try {
@@ -165,7 +198,7 @@ puntos.put('/programa', async (c) => {
         .update({ ...parsed.data, updated_at: new Date().toISOString() })
         .eq('id', (existe as any).id).eq('tenant_id', tenantId).select().single();
       if (error) throw new Error(error.message);
-      return ok(c, data);
+      return ok(c, { ...(data as any), wallet: await sincronizarWallet(tenantId, data) });
     }
 
     const { data: t } = await db.from('tenants').select('name').eq('id', tenantId).maybeSingle();
@@ -181,7 +214,7 @@ puntos.put('/programa', async (c) => {
       if (sinTabla(error.message)) return fail(c, SIN_TABLA, 409);
       throw new Error(error.message);
     }
-    return ok(c, data, 201);
+    return ok(c, { ...(data as any), wallet: await sincronizarWallet(tenantId, data) }, 201);
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
