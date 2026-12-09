@@ -179,7 +179,14 @@ export interface ProgramaWallet {
   stamps_goal: number;
   points_goal: number;
   reward_text: string;
-  design?: { color?: string; logo_url?: string | null; imagen_url?: string | null } | null;
+  design?: {
+    color?: string; logo_url?: string | null; imagen_url?: string | null;
+    /* Los dos textos de la tarjeta en la billetera. Si están vacíos se usan
+       el nombre del negocio y el del programa, que es lo razonable; existen
+       para el negocio que se llama distinto de como quiere que lo lean en el
+       teléfono. */
+    wallet_negocio?: string | null; wallet_programa?: string | null;
+  } | null;
 }
 
 export interface TarjetaWallet {
@@ -194,8 +201,8 @@ export interface TarjetaWallet {
 export function clasePrograma(p: ProgramaWallet, negocio: string): Record<string, any> {
   const clase: Record<string, any> = {
     id: idDeClase(p.id),
-    issuerName: negocio || 'Negocio',
-    programName: p.name || 'Tarjeta de cliente',
+    issuerName: (p.design?.wallet_negocio || '').trim() || negocio || 'Negocio',
+    programName: (p.design?.wallet_programa || '').trim() || p.name || 'Tarjeta de cliente',
     /**
      * `reviewStatus`, que cambia UNA vez en la vida de la cuenta.
      *
