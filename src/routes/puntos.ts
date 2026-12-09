@@ -214,16 +214,40 @@ puntos.get('/tarjetas', async (c) => {
 /** Una tarjeta nueva, con código libre. */
 async function crearTarjeta(tenantId: string, programId: string, datos: {
   customer_id?: string | null; holder_name?: string | null; holder_phone?: string | null;
+  /** Correo y cumpleaños: los datos con los que después se le puede escribir. */
+  holder_email?: string | null; holder_birthdate?: string | null;
 }) {
+  /* `holder_email` y `holder_birthdate` son de la migración 169: si no corrió,
+     la tarjeta se crea IGUAL sin esos campos. Que falte una columna no puede
+     dejar a un cliente sin tarjeta con el QR escaneado y el teléfono en la
+     mano. */
+  let sinColumnasNuevas = false;
   for (let intento = 0; intento < 8; intento++) {
-    const { data, error } = await db.from('loyalty_cards').insert({
+    const fila: Record<string, any> = {
       tenant_id: tenantId, program_id: programId,
       customer_id: datos.customer_id ?? null,
       holder_name: datos.holder_name ?? null,
       holder_phone: datos.holder_phone ?? null,
       code: nuevoCodigo(),
-    }).select().single();
+    };
+    if (!sinColumnasNuevas) {
+      fila.holder_email = datos.holder_email ?? null;
+      fila.holder_birthdate = datos.holder_birthdate ?? null;
+    }
+    const { data, error } = await db.from('loyalty_cards').insert(fila).select().single();
     if (!error) return data as any;
+    if (/holder_email|holder_birthdate/.test(error.message ?? '')) {
+      console.warn('[puntos] sin las columnas de la migración 169: la tarjeta se crea sin correo ni cumpleaños');
+      sinColumnasNuevas = true;
+      continue;
+    }
+    /* Mismo correo en el mismo programa: es su tarjeta, no una nueva. */
+    if (/loyalty_cards_correo_idx/.test(error.message ?? '') && datos.holder_email) {
+      const { data: suya } = await db.from('loyalty_cards')
+        .select('*').eq('program_id', programId)
+        .ilike('holder_email', datos.holder_email).maybeSingle();
+      if (suya) return suya as any;
+    }
     /* Código repetido: se reintenta con otro. Cliente repetido: es su tarjeta. */
     if (/loyalty_cards_cliente_idx/.test(error.message ?? '')) {
       const { data: suya } = await db.from('loyalty_cards')
@@ -809,16 +833,47 @@ puntosPublico.post('/alta/:slug', async (c) => {
     const b = await c.req.json().catch(() => ({} as any));
 
     /**
-     * Si ya tiene tarjeta con ese teléfono, se le devuelve la SUYA.
+     * Si ya tiene tarjeta con ese correo (o ese teléfono), se le devuelve la SUYA.
      *
      * Quien escanea el QR dos veces no quiere dos tarjetas: quiere ver la que
      * tiene. Darle una nueva le borra los sellos a la vista, que es la peor
      * forma de recibir a alguien que volvió.
      */
     const tel = String(b?.holder_phone ?? '').replace(/\D/g, '').slice(0, 20);
-    if (tel) {
-      const { data: suya } = await db.from('loyalty_cards')
-        .select('*').eq('program_id', (prog as any).id).eq('holder_phone', tel).maybeSingle();
+    const nombre = String(b?.holder_name ?? '').trim().slice(0, 80);
+    const correo = String(b?.holder_email ?? '').trim().toLowerCase().slice(0, 160);
+    const cumple = String(b?.holder_birthdate ?? '').trim().slice(0, 10);
+
+    /**
+     * Nombre, correo y cumpleaños: sin eso no hay a quién escribirle.
+     *
+     * La tarjeta se añade a la Wallet y el cliente no vuelve a ver un código,
+     * así que el único modo de avisarle que le faltan dos sellos, o de
+     * felicitarlo el día del cumpleaños, es este formulario. Por eso los tres
+     * son obligatorios aquí aunque la columna los acepte nulos.
+     */
+    if (!nombre) return fail(c, 'Hace falta el nombre.', 400);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(correo)) return fail(c, 'Hace falta un correo válido.', 400);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cumple)) return fail(c, 'Hace falta la fecha de nacimiento.', 400);
+    const d = new Date(`${cumple}T00:00:00Z`);
+    if (Number.isNaN(d.getTime()) || d.getUTCFullYear() < 1900 || d.getTime() > Date.now()) {
+      return fail(c, 'Esa fecha de nacimiento no es válida.', 400);
+    }
+
+    const suyaPor = async (campo: 'holder_phone' | 'holder_email', valor: string) => {
+      const q = db.from('loyalty_cards').select('*').eq('program_id', (prog as any).id);
+      const { data, error } = campo === 'holder_email'
+        ? await q.ilike('holder_email', valor).maybeSingle()
+        : await q.eq('holder_phone', valor).maybeSingle();
+      /* Si la columna del correo no existe todavía (migración 169), no hay
+         nada que buscar: no es un error, es que aún no se guarda. */
+      if (error && /holder_email/.test(error.message ?? '')) return null;
+      return data ?? null;
+    };
+
+    for (const [campo, valor] of [['holder_email', correo], ['holder_phone', tel]] as const) {
+      if (!valor) continue;
+      const suya = await suyaPor(campo, valor);
       if (suya) {
         const { data: t } = await db.from('tenants')
           .select('name').eq('id', (prog as any).tenant_id).maybeSingle();
@@ -827,8 +882,10 @@ puntosPublico.post('/alta/:slug', async (c) => {
     }
 
     const card = await crearTarjeta((prog as any).tenant_id, (prog as any).id, {
-      holder_name: b?.holder_name ? String(b.holder_name).slice(0, 80) : null,
+      holder_name: nombre,
       holder_phone: tel || null,
+      holder_email: correo,
+      holder_birthdate: cumple,
     });
     void sumarContador('loyalty_programs', (prog as any).id, 'signups');
     const { data: t } = await db.from('tenants')

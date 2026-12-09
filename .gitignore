@@ -7,3 +7,7 @@ dist/
 /playwright-report/
 /playwright/.cache/
 /blob-report/
+
+# Respaldos del .env: llevan las mismas llaves adentro.
+.env.*
+!.env.example

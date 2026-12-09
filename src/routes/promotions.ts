@@ -8,7 +8,7 @@ const promotions = new Hono<{ Variables: { userId: string; tenantId: string; rol
 const PromotionSchema = z.object({
   name: z.string().min(1),
   description: z.string().optional().nullable(),
-  type: z.enum(['percentage', 'fixed', 'bogo', 'bundle', '2x1', 'combo', 'qty_bundle', 'second_half', 'gift'])
+  type: z.enum(['percentage', 'fixed', 'bogo', 'bundle', '2x1', 'combo', 'qty_bundle', 'second_half', 'gift', 'balde'])
     .optional().default('percentage'),
   value: z.number().nonnegative(),
   /** Promo por cantidad: cuántas unidades/kg forman el paquete (`value` = su precio). */
@@ -90,6 +90,24 @@ promotions.post('/', async (c) => {
     if (parsed.data.type === 'qty_bundle' && !(Number(parsed.data.bundle_qty) > 0)) {
       return fail(c, 'La promoción por cantidad necesita cuántas unidades forman el paquete.', 422);
     }
+    /**
+     * EL BALDE: sin estas tres cosas no se puede ofrecer en el salón.
+     *
+     * Un balde a medio configurar aparecería en el menú del mesero y reventaría
+     * con el cliente al frente —o peor, cobraría ₡0—. Se revisa acá y no solo en
+     * la pantalla porque el precio del balde es el precio de la venta.
+     */
+    if (parsed.data.type === 'balde') {
+      if (!(Number(parsed.data.bundle_qty) > 0)) {
+        return fail(c, 'El balde necesita cuántas cervezas lleva.', 422);
+      }
+      if (!(Number(parsed.data.value) > 0)) {
+        return fail(c, 'El balde necesita su precio.', 422);
+      }
+      if (!parsed.data.product_ids || parsed.data.product_ids.length === 0) {
+        return fail(c, 'Elegí cuáles cervezas se pueden meter en el balde.', 422);
+      }
+    }
 
     const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Costa_Rica' });
     const payload = {
@@ -157,6 +175,20 @@ promotions.put('/:id', async (c) => {
     if (parsed.data.type === 'qty_bundle' && parsed.data.bundle_qty !== undefined
         && !(Number(parsed.data.bundle_qty) > 0)) {
       return fail(c, 'La promoción por cantidad necesita cuántas unidades forman el paquete.', 422);
+    }
+    /* El balde, igual que al crear: solo se revisa lo que viene en el parche,
+       porque un PUT parcial puede traer el precio y no las cervezas. */
+    if (parsed.data.type === 'balde') {
+      if (parsed.data.bundle_qty !== undefined && !(Number(parsed.data.bundle_qty) > 0)) {
+        return fail(c, 'El balde necesita cuántas cervezas lleva.', 422);
+      }
+      if (parsed.data.value !== undefined && !(Number(parsed.data.value) > 0)) {
+        return fail(c, 'El balde necesita su precio.', 422);
+      }
+      if (parsed.data.product_ids !== undefined
+          && (!parsed.data.product_ids || parsed.data.product_ids.length === 0)) {
+        return fail(c, 'Elegí cuáles cervezas se pueden meter en el balde.', 422);
+      }
     }
 
     // Una fecha de fin vacía significa "permanente", no "sin cambios": hay que
