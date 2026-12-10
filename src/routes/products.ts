@@ -200,6 +200,78 @@ products.post('/', requirePermission('inventory', 'create'), async (c) => {
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
+/**
+ * POST /products/bulk — un lote de productos en UNA petición.
+ *
+ * Importar un catálogo era una petición por producto. Cada una paga el
+ * autenticado, el estado del negocio y el permiso —cuatro o cinco consultas
+ * antes de llegar al insert—, así que un catálogo de 2000 productos eran unas
+ * diez mil consultas contra una base chica. Sostenido unos minutos, eso agota
+ * las conexiones: las primeras filas entran con 201 y de un momento a otro
+ * todo empieza a responder 500, que es exactamente lo que pasó.
+ *
+ * Por lotes, esas mismas 2000 filas son 40 peticiones. El trabajo del insert
+ * es el mismo; lo que desaparece son los nueve mil novecientos sesenta viajes
+ * de ida y vuelta que no insertaban nada.
+ *
+ * Devuelve fila por fila qué entró y qué no: un catálogo donde tres filas
+ * tienen un dato malo tiene que cargar las otras 1997, y el que importa tiene
+ * que saber cuáles revisar.
+ */
+products.post('/bulk', requirePermission('inventory', 'create'), async (c) => {
+  try {
+    const tenantId = c.get('tenantId');
+    const cuerpo = await c.req.json().catch(() => ({} as any));
+    const items = Array.isArray(cuerpo?.items) ? cuerpo.items : null;
+    if (!items) return fail(c, 'Se esperaba { items: [...] }.', 422);
+    if (!items.length) return ok(c, { creados: [], fallos: [] });
+    /* El tope es lo que cabe cómodo en los 30 segundos de la función, no un
+       número redondo: pasado eso el lote muere entero y el que importa no
+       sabe cuáles entraron. */
+    if (items.length > 200) return fail(c, 'Máximo 200 productos por lote.', 422);
+
+    const validas: any[] = [];
+    const fallos: Array<{ indice: number; error: string }> = [];
+    items.forEach((it: unknown, i: number) => {
+      const r = ProductSchema.safeParse(it);
+      if (r.success) validas.push({ ...r.data, tracks_stock: r.data.tracks_stock ?? true, tenant_id: tenantId });
+      else fallos.push({ indice: i, error: r.error.message });
+    });
+    if (!validas.length) return ok(c, { creados: [], fallos });
+
+    const insertar = async (filas: any[]) =>
+      db.from('products').insert(filas).select();
+
+    let { data, error } = await insertar(validas);
+    /* Igual que al crear de a una: sin la migración 143 no existe
+       `delivery_prices`, y el catálogo vale más que unos precios opcionales. */
+    if (error && /delivery_prices/.test(error.message)) {
+      ({ data, error } = await insertar(validas.map(({ delivery_prices: _dp, ...resto }) => resto)));
+      if (!error) console.warn('[products] sin la migración 143: el lote se creó sin precios por plataforma');
+    }
+
+    /**
+     * Si el lote entero falla, se reintenta fila por fila.
+     *
+     * Un insert de muchas filas es todo o nada: basta un SKU repetido para que
+     * se caigan las 199 filas buenas que iban con él. Reintentar de a una
+     * cuesta más, pero solo se paga cuando algo salió mal, y así el que
+     * importa recibe las buenas y la lista exacta de las malas.
+     */
+    if (error) {
+      const creados: any[] = [];
+      for (let i = 0; i < validas.length; i++) {
+        const { data: uno, error: e1 } = await db.from('products').insert(validas[i]).select().single();
+        if (e1) fallos.push({ indice: i, error: e1.message });
+        else creados.push(uno);
+      }
+      return ok(c, { creados, fallos }, 201);
+    }
+
+    return ok(c, { creados: data ?? [], fallos }, 201);
+  } catch (err: any) { return fail(c, err.message, 500); }
+});
+
 products.put('/:id', requirePermission('inventory', 'edit'), async (c) => {
   try {
     const tenantId = c.get('tenantId');
