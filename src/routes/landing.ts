@@ -105,6 +105,53 @@ const POR_OMISION = {
    */
   paquetes_orden: 'manual' as 'manual' | 'menor' | 'mayor',
   productos_orden: 'manual' as 'manual' | 'menor' | 'mayor',
+  /**
+   * LOS PRODUCTOS NFC: plaquitas, llaveros y stands.
+   *
+   * Sección propia y no una fila más del catálogo porque se venden distinto y
+   * tienen su propia página de anuncios (/nfc). El catálogo es equipo del
+   * sistema —una impresora, la puesta en marcha—; esto se le vende también a
+   * quien no es cliente del sistema, y es lo más barato que vendemos, así que
+   * es por donde entra mucha gente.
+   *
+   * VIENEN CON PRECIO DE ARRANQUE, al revés que las otras listas. El motivo es
+   * práctico: la página /nfc ya está publicada y anunciándose, y una landing de
+   * anuncios sin precios es plata tirada. Estos son los precios al día de hoy;
+   * en cuanto se tocan desde el panel, mandan los del panel.
+   */
+  nfc_titulo: 'Reseñas de Google y productos NFC',
+  nfc_bajada: 'Plaquitas y llaveros impresos en 3D: el cliente acerca el celular y le abre '
+    + 'directo tu página de reseñas, tu Instagram o el menú de la mesa. Sin aplicación y sin '
+    + 'que tenga que buscar nada.',
+  nfc: [
+    {
+      nombre: 'Llavero NFC de reseñas de Google',
+      precio: '₡1.500',
+      descripcion: 'Para llevar en el llavero o dejarlo en la caja. El cliente lo acerca al '
+        + 'celular y se le abre tu página de reseñas.',
+      imagen: '',
+    },
+    {
+      nombre: 'Stand NFC de reseñas de Google',
+      precio: '₡10.000',
+      descripcion: 'Se pone en el mostrador, a la vista. Pensado para que el cliente lo vea '
+        + 'justo cuando está pagando.',
+      imagen: '',
+    },
+    {
+      nombre: 'NFC de Instagram',
+      precio: '₡10.000',
+      descripcion: 'Abre tu perfil de Instagram al acercar el celular. Para que te sigan sin '
+        + 'tener que buscarte por nombre.',
+      imagen: '',
+    },
+    {
+      nombre: 'NFC de Facebook',
+      precio: '₡10.000',
+      descripcion: 'Lo mismo pero con tu página de Facebook.',
+      imagen: '',
+    },
+  ] as Array<{ nombre: string; precio: string; descripcion: string; imagen?: string }>,
   catalogo_titulo: 'Catálogo',
   catalogo_bajada: 'Equipo y servicios que se compran una vez.',
   catalogo: [] as Array<{ nombre: string; precio: string; descripcion: string; imagen?: string }>,
