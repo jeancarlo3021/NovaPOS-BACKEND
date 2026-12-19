@@ -90,26 +90,67 @@ const InvoiceSchema = z.object({
 // número de secuencia ya usado por el tenant (los dígitos finales de cualquier
 // formato) y le suma 1. `attemptOffset` permite reintentar ante colisión.
 export async function nextInvoiceNumber(tenantId: string, attemptOffset = 0, floor = 0): Promise<string> {
-  // ⚠️ Paginado: Supabase trae máx 1000 filas por query. Con miles de facturas,
-  // sin paginar/ordenar el máximo salía MÁS BAJO que el real → número DUPLICADO.
-  // Solo consecutivos SIMPLES (1-6 dígitos puros); se ignoran fechas/claves de FE.
-  const PAGE = 1000;
-  let maxSeq = 0;
-  for (let from = 0; ; from += PAGE) {
-    const { data, error } = await db.from('invoices')
-      .select('invoice_number').eq('tenant_id', tenantId)
-      .order('id', { ascending: true }).range(from, from + PAGE - 1);
-    if (error) break;
-    const chunk = (data ?? []) as any[];
-    for (const r of chunk) {
+  /**
+   * EL MÁXIMO SE BUSCA EN DOS VENTANAS CHICAS, NO EN TODA LA TABLA.
+   *
+   * ── Qué hacía antes ────────────────────────────────────────────────────
+   * Bajaba TODAS las facturas del negocio, de mil en mil, para quedarse con
+   * un número. Eso corre en CADA COBRO, así que el precio de vender crecía
+   * con el historial y no paraba nunca. Medido en producción: un negocio con
+   * 972 facturas pagaba 0,5 s por venta; uno con 16.065 pagaba SIETE SEGUNDOS,
+   * con el cliente esperando en la caja. Un mostrador que factura cien veces
+   * al día iba a terminar inservible solo por haber vendido mucho.
+   *
+   * ── Por qué dos consultas y no una ─────────────────────────────────────
+   * `invoice_number` es TEXTO, así que ordenarlo no da el mayor número:
+   * '972' va después de '1000' alfabéticamente. Entonces se miran dos lados
+   * baratos, en paralelo, y se toma el mayor de los dos:
+   *
+   *   · las últimas por FECHA — donde está el consecutivo en uso; y
+   *   · las mayores por TEXTO — que rescata los números largos (seis dígitos
+   *     con ceros, numeraciones migradas) que la ventana por fecha no ve.
+   *
+   * ── Y si aun así se queda corto ────────────────────────────────────────
+   * No se rompe nada: la columna tiene índice único por negocio y el insert
+   * de abajo ya reintenta hasta ocho veces subiendo el número. Esto es una
+   * APUESTA rápida; el reintento es la garantía.
+   */
+  const VENTANA = 500;
+  const leer = async (q: any): Promise<number> => {
+    const { data, error } = await q;
+    if (error) return 0;
+    let max = 0;
+    for (const r of (data ?? []) as any[]) {
       const s = String(r.invoice_number ?? '').trim();
-      if (/^\d{1,10}$/.test(s)) maxSeq = Math.max(maxSeq, parseInt(s, 10));
+      if (/^\d{1,10}$/.test(s)) max = Math.max(max, parseInt(s, 10));
     }
-    if (chunk.length < PAGE) break;
-  }
+    return max;
+  };
+
+  const [porFecha, porTexto] = await Promise.all([
+    leer(db.from('invoices').select('invoice_number').eq('tenant_id', tenantId)
+      .order('created_at', { ascending: false }).limit(VENTANA)),
+    leer(db.from('invoices').select('invoice_number').eq('tenant_id', tenantId)
+      .order('invoice_number', { ascending: false }).limit(VENTANA)),
+  ]);
+
+  const maxSeq = Math.max(porFecha, porTexto);
   // `floor` = consecutivo inicial configurado en Datos de FE (numeración migrada):
   // el próximo número nunca es menor que ese piso.
   return String(Math.max(maxSeq + 1, floor) + attemptOffset).padStart(6, '0');
+}
+
+/**
+ * El mayor consecutivo ya usado, sin el formateo.
+ *
+ * Existe para poder ARRANCAR la búsqueda al principio del cobro y recogerla
+ * más abajo: así viaja en paralelo con la comprobación de doble cobro y la de
+ * la caja, en vez de esperar su turno. Es el mismo criterio que
+ * `nextInvoiceNumber`, que la usa.
+ */
+export async function maxConsecutivo(tenantId: string): Promise<number> {
+  const n = await nextInvoiceNumber(tenantId, 0, 0);
+  return parseInt(n, 10) - 1;
 }
 
 /** Piso de consecutivo migrado: el MAYOR de los "Próx. …" configurados en
@@ -200,6 +241,22 @@ invoices.post('/', async (c) => {
     if (!parsed.success) return fail(c, parsed.error.message, 422);
 
     const { items, invoice_number, ...invoiceData } = parsed.data;
+
+    /**
+     * EL CONSECUTIVO SE VA BUSCANDO MIENTRAS SE HACE LO DEMÁS.
+     *
+     * Estas dos consultas no dependen de nada de lo que viene abajo, así que
+     * arrancan YA y se recogen cuando hagan falta. Antes esperaban su turno
+     * detrás de la comprobación de doble cobro y la de la caja, y un cobro era
+     * una fila de viajes a la base, cada uno esperando al anterior.
+     *
+     * No llevan `await` acá a propósito. El `catch` vacío es para que, si
+     * fallan, no revienten como «unhandled rejection» antes de que alguien las
+     * mire: abajo se vuelven a esperar y ahí sí se maneja el error.
+     */
+    const pFloor = consecutivoFloor(tenantId);
+    const pMaxSeq = maxConsecutivo(tenantId);
+    pFloor.catch(() => {}); pMaxSeq.catch(() => {});
 
     /**
      * ¿Esta venta offline ya se subió?
@@ -355,8 +412,12 @@ invoices.post('/', async (c) => {
      * en una venta en línea el servidor manda, para que nadie pueda elegir el
      * número de su factura desde afuera.
      */
-    const floor = await consecutivoFloor(tenantId);
-    let finalNumber = await nextInvoiceNumber(tenantId, 0, floor);
+    // Se recogen las dos consultas que salieron al principio del cobro.
+    const [floor, maxSeq] = await Promise.all([
+      pFloor.catch(() => 0),
+      pMaxSeq.catch(() => 0),
+    ]);
+    let finalNumber = String(Math.max(maxSeq + 1, floor)).padStart(6, '0');
 
     const propuesto = String(invoice_number ?? '').replace(/\D/g, '');
     if (invoiceData.offline_id && propuesto) {
