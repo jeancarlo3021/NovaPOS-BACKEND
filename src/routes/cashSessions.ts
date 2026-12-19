@@ -86,11 +86,18 @@ cashSessions.get('/active', async (c) => {
      * Sin el parámetro, la de este usuario — como siempre.
      */
     const term = Number(c.req.query('terminal'));
-    const porMaquina = Number.isFinite(term) && term >= 1;
+    let porMaquina = Number.isFinite(term) && term >= 1;
+
+    /* Si el negocio declaró UNA sola caja, la abierta es la del negocio y no la
+       de quien pregunta: el que entra a relevar ve la gaveta que está abierta,
+       aunque la haya abierto otro y desde otro equipo. */
+    const unica = porMaquina ? null : await cajaUnica(tenantId);
 
     let q = db.from('cash_sessions').select('*')
       .eq('tenant_id', tenantId).eq('status', 'open');
-    q = porMaquina ? q.eq('terminal', term) : q.eq('user_id', userId);
+    if (porMaquina) q = q.eq('terminal', term);
+    else if (!unica) q = q.eq('user_id', userId);
+    if (unica) porMaquina = true;   // para la adopción de más abajo
 
     const { data, error } = await q
       .order('opening_date', { ascending: false }).limit(1).maybeSingle();
@@ -100,9 +107,14 @@ cashSessions.get('/active', async (c) => {
        terminal anotada. Se adopta la del usuario para no obligarlo a cerrar a
        ciegas una caja que el POS ya no encuentra. */
     if (!data && porMaquina) {
-      const { data: suya } = await db.from('cash_sessions').select('*')
-        .eq('tenant_id', tenantId).eq('user_id', userId).eq('status', 'open')
-        .is('terminal', null)
+      /* Con una sola caja se adopta la de CUALQUIERA: las cajas abiertas de
+         antes de declararla no tienen terminal anotada, y si solo se mirara la
+         del que pregunta, la que dejó abierta un compañero quedaría invisible
+         —y por lo tanto imposible de cerrar— para todos los demás. */
+      let qVieja = db.from('cash_sessions').select('*')
+        .eq('tenant_id', tenantId).eq('status', 'open').is('terminal', null);
+      if (!unica) qVieja = qVieja.eq('user_id', userId);
+      const { data: suya } = await qVieja
         .order('opening_date', { ascending: false }).limit(1).maybeSingle();
       if (suya) return ok(c, suya);
     }
@@ -158,6 +170,32 @@ async function ajustesGenerales(tenantId: string): Promise<any> {
   return (data as any)?.config ?? {};
 }
 
+/**
+ * EL NEGOCIO DE UNA SOLA CAJA.
+ *
+ * Cuando hay varias cajas, cada equipo elige la suya y la gaveta cuelga de la
+ * máquina. Cuando hay UNA sola, no hay nada que elegir: la caja del negocio es
+ * esa, y da igual desde qué equipo o con qué usuario se abra.
+ *
+ * Esto importa porque el modo por omisión —sin cajas configuradas— cuelga la
+ * caja del USUARIO, y entonces dos personas en el mismo mostrador abren dos
+ * cajas sobre la misma gaveta. Las ventas se reparten entre las dos y ninguno
+ * de los dos arqueos cuadra: lo contado está completo en la gaveta, pero el
+ * sistema lo tiene partido. Pasó, con tres días de turnos encimados.
+ *
+ * Declarar una sola caja es, entonces, declarar que el negocio tiene una sola
+ * gaveta: se abre una vez, la ve cualquiera y la cierra cualquiera.
+ */
+async function cajaUnica(tenantId: string): Promise<{ terminal: number; nombre: string } | null> {
+  const { data } = await db.from('settings')
+    .select('config').eq('tenant_id', tenantId).eq('type', 'cajas').maybeSingle();
+  const lista = (data as any)?.config?.lista;
+  if (!Array.isArray(lista) || lista.length !== 1) return null;
+  const terminal = Math.floor(Number(lista[0]?.terminal) || 0);
+  if (!(terminal >= 1)) return null;
+  return { terminal, nombre: String(lista[0]?.nombre ?? `Caja ${terminal}`) };
+}
+
 cashSessions.post('/open', async (c) => {
   try {
     const tenantId = c.get('tenantId');
@@ -191,10 +229,20 @@ cashSessions.post('/open', async (c) => {
     /* Con máquina, el candado es POR MÁQUINA: lo que no puede haber es dos
        cajas abiertas sobre la misma gaveta. Que el mismo cajero tenga una en
        la caja 1 y otra en la caja 2 es lo normal en un local con dos cajas. */
-    const term = parsed.data.terminal ?? null;
+    /* Con UNA sola caja declarada, la que se abre es esa aunque el equipo no
+       la tenga elegida: así nadie abre una segunda sobre la misma gaveta por
+       no haber configurado su máquina. */
+    const unica = parsed.data.terminal ? null : await cajaUnica(tenantId);
+    const term = parsed.data.terminal ?? unica?.terminal ?? null;
     let qAbiertas = db.from('cash_sessions')
       .select('*').eq('tenant_id', tenantId).eq('status', 'open');
-    qAbiertas = term ? qAbiertas.eq('terminal', term) : qAbiertas.eq('user_id', userId);
+    if (term) qAbiertas = unica
+      /* El candado de la caja única mira TODAS las abiertas del negocio, con
+         terminal o sin ella: lo que no puede haber es dos gavetas abiertas
+         donde el negocio dijo que hay una. */
+      ? qAbiertas
+      : qAbiertas.eq('terminal', term);
+    else qAbiertas = qAbiertas.eq('user_id', userId);
     const { data: abiertas } = await qAbiertas
       .order('opening_date', { ascending: false }).limit(2);
 
@@ -226,7 +274,8 @@ cashSessions.post('/open', async (c) => {
       terminal:       term,
       /* El nombre va COPIADO: si le cambian el nombre a la caja, el arqueo de
          hace tres meses tiene que seguir diciendo cómo se llamaba. */
-      caja_nombre:    parsed.data.caja_nombre?.trim() || (term ? `Caja ${term}` : null),
+      caja_nombre:    parsed.data.caja_nombre?.trim() || unica?.nombre
+        || (term ? `Caja ${term}` : null),
     }).select().single();
     /* Sin la migración 139 estas dos columnas no existen todavía. La caja tiene
        que poder abrirse igual: se reintenta sin ellas y se avisa en el log. */
@@ -564,14 +613,22 @@ cashSessions.post('/:id/close', async (c) => {
     // Cajas fantasma: si el usuario tenía más de una abierta, cerrar solo la
     // actual dejaba la vieja viva — y al rato el POS la mostraba como si la caja
     // se hubiera reabierto sola. Se cierran las demás con nota, sin montos.
+    //
+    // Con UNA sola caja declarada la limpieza es del NEGOCIO, no del usuario:
+    // ahí la gaveta es una, así que dos cajas abiertas son dos registros de la
+    // misma gaveta aunque los haya abierto gente distinta. Es la única forma de
+    // salir de un enredo ya hecho —dos turnos encimados— sin ir a la base: se
+    // cuenta la gaveta una vez, se cierra, y lo demás se va con ella.
     try {
+      const unicaCierre = await cajaUnica(tenantId);
       const { data: sess } = await db.from('cash_sessions')
         .select('user_id').eq('id', id).eq('tenant_id', tenantId).maybeSingle();
       const owner = (sess as any)?.user_id;
-      if (owner) {
-        const { data: otras } = await db.from('cash_sessions')
-          .select('id').eq('tenant_id', tenantId).eq('user_id', owner)
-          .eq('status', 'open').neq('id', id);
+      if (owner || unicaCierre) {
+        let qOtras = db.from('cash_sessions')
+          .select('id').eq('tenant_id', tenantId).eq('status', 'open').neq('id', id);
+        if (!unicaCierre) qOtras = qOtras.eq('user_id', owner);
+        const { data: otras } = await qOtras;
         for (const o of (otras ?? []) as any[]) {
           await db.from('cash_sessions').update({
             status: 'closed',
