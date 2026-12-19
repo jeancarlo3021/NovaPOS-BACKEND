@@ -40,7 +40,7 @@ export default defineConfig({
   // bloque y los tests apuntan a baseURL directamente (más rápido y debugeable).
   webServer: {
     command: 'npm run dev',
-    url: 'http://127.0.0.1:3001/health',  // 127.0.0.1 explícito evita problemas IPv6
+    url: 'http://127.0.0.1:3001/api/health',  // 127.0.0.1 explícito evita problemas IPv6
     reuseExistingServer: true,             // si ya hay un dev server, lo reutiliza
     timeout: 90_000,                       // tsx watch + supabase init puede tardar
     stdout: 'pipe',
