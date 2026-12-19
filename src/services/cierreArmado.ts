@@ -65,7 +65,21 @@ export async function armarCierre(tenantId: string, id: string): Promise<CierreA
     }
 
     if (ses.cierre_detalle) {
-      return { detalle: ses.cierre_detalle as CierreParaRevisar, reconstruido: false };
+      /* El cajero, por su nombre.
+         Los cierres hechos hasta hoy guardaron el CORREO en `cashier_name`, y
+         el papel lo imprime dos veces: arriba, y abajo sobre la raya de la
+         firma. Un arqueo que se firma no puede decir «fulano852@gmail.com»
+         donde va un nombre. Se corrige solo cuando lo guardado es un correo:
+         si ya trae un nombre, ese manda, porque de un cierre lo que se
+         reimprime son los datos de ese día y no los de hoy. */
+      const det = { ...(ses.cierre_detalle as any) };
+      if (/@/.test(String(det.cashier_name ?? '')) && ses.user_id) {
+        const { data: u } = await db.from('users')
+          .select('ticket_alias, full_name').eq('id', ses.user_id).maybeSingle();
+        const nombre = (u as any)?.ticket_alias || (u as any)?.full_name;
+        if (nombre) det.cashier_name = nombre;
+      }
+      return { detalle: det as CierreParaRevisar, reconstruido: false };
     }
 
     // ── Rearmar desde las ventas del turno ──────────────────────────────────
