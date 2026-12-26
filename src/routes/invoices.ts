@@ -650,7 +650,7 @@ invoices.post('/:id/void', async (c) => {
     // 1) Verificar estado actual: rechazar si la factura ya está anulada o
     //    si es un draft, para que no se pueda anular dos veces el mismo recibo.
     const { data: current, error: readErr } = await db.from('invoices')
-      .select('id, status, invoice_number')
+      .select('id, status, invoice_number, fe_clave, fe_nc_clave')
       .eq('id', id).eq('tenant_id', tenantId).maybeSingle();
     if (readErr) throw new Error(readErr.message);
     if (!current) return fail(c, 'Factura no encontrada', 404);
@@ -762,6 +762,50 @@ invoices.post('/:id/void', async (c) => {
       }
     } catch (e) { console.warn('[void] no se pudo anular la CxC:', e); }
 
+    /**
+     * LA NOTA DE CRÉDITO, ACÁ, QUE ES POR DONDE PASAN TODAS LAS ANULACIONES.
+     *
+     * Un comprobante electrónico aceptado por Hacienda no se «desanula»
+     * borrándolo de la base: se cancela con una nota de crédito. Hasta ahora
+     * eso lo pedía SOLO la pantalla, y solo cuando había internet en el
+     * momento de anular. Todo lo que no pasara por ahí —una anulación hecha
+     * sin conexión, que se encola y sube después; una anulación desde otra
+     * pantalla; una fila de la lista que no traía `fe_clave`— dejaba la venta
+     * anulada en el sistema y VIVA en Hacienda.
+     *
+     * Medido en producción el 24 de diciembre de 2026: 19 comprobantes
+     * electrónicos aceptados, anulados, sin nota de crédito, por ₡434 910.
+     *
+     * Acá adentro se cubren todos los caminos, porque todos terminan en este
+     * endpoint. Si la nota falla, la anulación NO se deshace —la venta mal
+     * hecha tiene que salir de los reportes igual— pero el resultado viaja en
+     * la respuesta para que la caja lo vea y pueda reintentar.
+     */
+    let nota_credito: 'emitida' | 'no_aplica' | 'fallo' = 'no_aplica';
+    let nota_credito_error: string | null = null;
+    if ((current as any).fe_clave && !(current as any).fe_nc_clave) {
+      try {
+        const { emitCreditNoteCore } = await import('./hacienda.js');
+        const r = await emitCreditNoteCore(c, tenantId, id, motivo || 'Anulación de documento');
+        if (r.status < 400) nota_credito = 'emitida';
+        else {
+          const cuerpo: any = await r.clone().json().catch(() => null);
+          const msg = String(cuerpo?.error ?? cuerpo?.message ?? `HTTP ${r.status}`);
+          /* «Ya tiene una nota de crédito» no es un fallo: es que alguien se
+             adelantó (la pantalla, o un reintento). El resultado es el que se
+             quería. */
+          if (r.status === 409 || /ya tiene una nota/i.test(msg)) nota_credito = 'emitida';
+          else { nota_credito = 'fallo'; nota_credito_error = msg; }
+        }
+      } catch (e: any) {
+        nota_credito = 'fallo';
+        nota_credito_error = e?.message ?? 'No se pudo emitir la nota de crédito';
+      }
+      if (nota_credito === 'fallo') {
+        console.warn('[void] NC no emitida', current.invoice_number, nota_credito_error);
+      }
+    }
+
     // El resultado del reintegro viaja con la respuesta: si algo no se pudo
     // devolver, la caja tiene que enterarse en el momento, no al hacer conteo.
     return ok(c, {
@@ -769,6 +813,8 @@ invoices.post('/:id/void', async (c) => {
       restocked,
       restock_target: truckId ? 'truck' : 'inventory',
       restock_skipped: saltadas.length,
+      nota_credito,
+      nota_credito_error,
     });
   } catch (err: any) { return fail(c, err.message, 500); }
 });
