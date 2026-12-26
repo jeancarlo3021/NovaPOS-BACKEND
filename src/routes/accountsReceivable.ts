@@ -109,7 +109,7 @@ export async function createReceivable(tenantId: string, r: {
   total_amount: number; due_date?: string | null;
   source: 'pos' | 'manual' | 'distribution'; notes?: string | null;
 }) {
-  const res = await db.from('accounts_receivable').insert({
+  const fila = {
     tenant_id: tenantId,
     customer_id: r.customer_id ?? null,
     customer_name: r.customer_name ?? null,
@@ -121,13 +121,45 @@ export async function createReceivable(tenantId: string, r: {
     status: 'pending',
     source: r.source,
     notes: r.notes ?? null,
-  }).select().single();
+  };
 
-  if (res.error) {
-    throw new Error(
-      `No se pudo crear la cuenta por cobrar de ${r.invoice_number ?? 'la venta'}: ${res.error.message}`);
+  /**
+   * SE REINTENTA, PORQUE LO QUE SE PIERDE ES PLATA QUE NADIE COBRA.
+   *
+   * La mercadería ya salió y la factura ya existe: si el insert se cae, la
+   * deuda no queda en ninguna parte, el cliente aparece al día y nadie se
+   * entera. Pasó —ventas a crédito sin cuenta por cobrar en cinco negocios—, y
+   * no por un error de datos: las mismas filas entran bien al reintentarlas.
+   * Era la conexión con la base, que falla de vez en cuando.
+   *
+   * Antes de cada reintento se mira si la cuenta YA quedó creada: un timeout
+   * puede llegar después de que la base guardó la fila, y reintentar a ciegas
+   * dejaría la misma deuda cobrándose dos veces.
+   */
+  let ultimo = '';
+  for (let intento = 1; intento <= 3; intento++) {
+    if (intento > 1) {
+      await new Promise(r2 => setTimeout(r2, 250 * (intento - 1)));
+      if (r.invoice_id) {
+        const { data: ya } = await db.from('accounts_receivable')
+          .select('*').eq('tenant_id', tenantId).eq('invoice_id', r.invoice_id).limit(1).maybeSingle();
+        if (ya) {
+          console.warn(`[cxc] la cuenta de ${r.invoice_number ?? r.invoice_id} ya estaba creada: no se repite`);
+          return { data: ya, error: null } as any;
+        }
+      }
+    }
+    const res = await db.from('accounts_receivable').insert(fila).select().single();
+    if (!res.error) {
+      if (intento > 1) console.warn(`[cxc] la cuenta de ${r.invoice_number ?? 'la venta'} se creó al intento ${intento}`);
+      return res;
+    }
+    ultimo = res.error.message;
+    console.error(`[cxc] intento ${intento}/3 de ${r.invoice_number ?? 'la venta'}: ${ultimo}`);
   }
-  return res;
+
+  throw new Error(
+    `No se pudo crear la cuenta por cobrar de ${r.invoice_number ?? 'la venta'} (3 intentos): ${ultimo}`);
 }
 
 /**
