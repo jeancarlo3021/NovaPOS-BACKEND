@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { db } from '../db/client.js';
 import { ok, fail } from '../utils/response.js';
 import { getUserZone } from '../utils/userZone.js';
+import { coincide } from '../utils/buscarClientes.js';
 
 const customers = new Hono<{ Variables: { userId: string; tenantId: string; role: string } }>();
 
@@ -134,17 +135,13 @@ customers.get('/', async (c) => {
         .range(from, from + PAGE - 1);
       // Restricción por zona: si el usuario tiene zona asignada, solo ve esa zona.
       if (userZone) query = query.eq('zone', userZone);
-      if (q) {
-        // ilike sobre name + identification + email
-        query = query.or(`name.ilike.%${q}%,identification.ilike.%${q}%,email.ilike.%${q}%,commercial_name.ilike.%${q}%`);
-      }
       const { data, error } = await query;
       if (error) throw new Error(error.message);
       const chunk = data ?? [];
       all.push(...chunk);
       if (chunk.length < PAGE) break;   // última página
     }
-    return ok(c, all);
+    return ok(c, q ? all.filter(x => coincide(x, q)) : all);
   } catch (err: any) { return fail(c, err.message, 500); }
 });
 
