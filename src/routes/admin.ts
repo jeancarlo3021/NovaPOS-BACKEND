@@ -1554,6 +1554,8 @@ admin.post('/payment-receipts', async (c) => {
       reference?: string | null;
       notes?: string | null;
       file_url?: string | null;
+      /** false = la suscripción YA se renovó aparte; este pago no le suma otro período. */
+      extend_subscription?: boolean;
     };
 
     if (!body.tenant_id) return fail(c, 'tenant_id requerido', 422);
@@ -1618,6 +1620,13 @@ admin.post('/payment-receipts', async (c) => {
             vitalicio = esVitalicio(cycle);
           }
 
+          /**
+           * «Renovar» ya puso la fecha elegida y DESPUÉS registra el pago. Si acá
+           * se volvía a sumar un ciclo, renovar un mes con el pago marcado
+           * regalaba otro. El pago suelto (tab Comprobantes) sí extiende.
+           */
+          const yaRenovada = body.extend_subscription === false;
+
           // 3) Base de cálculo: si la suscripción ya estaba vencida (o sin
           //    ends_at), sumar desde la fecha del pago. Si seguía vigente,
           //    sumar desde ends_at para no perder días pagados.
@@ -1626,7 +1635,8 @@ admin.post('/payment-receipts', async (c) => {
           const paymentMs   = new Date(paymentDate + 'T12:00:00').getTime();
           const baseMs = (currentEnds && currentEnds > now) ? currentEnds : paymentMs;
           // Un plan vitalicio no vence: el pago no le pone fecha.
-          const newEndsAt = vitalicio ? null : new Date(baseMs + cycleDays * 86400000).toISOString();
+          const newEndsAt = yaRenovada ? (sub.ends_at ?? null)
+            : vitalicio ? null : new Date(baseMs + cycleDays * 86400000).toISOString();
           nextBilling = newEndsAt;
 
           await db.from('subscriptions')
