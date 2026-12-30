@@ -16,21 +16,20 @@ test.describe('Auth middleware', () => {
     expect(body.error).toMatch(/token/i);
   });
 
-  /* SIN token es 401 y con un token QUE NO SIRVE es 403: el servidor distingue
-     «no te identificaste» de «te identificaste y no te acepto». Estos dos
-     esperaban 401 en los dos casos y por eso fallaban. */
-  test('rutas protegidas con token inválido devuelven 403', async ({ request }) => {
+  /* Sin token o con uno que no sirve: 401 en los dos casos. Desde que se
+     comprueba la firma, uno inventado ya no llega a buscar al usuario. */
+  test('rutas protegidas con token inválido devuelven 401', async ({ request }) => {
     const r = await request.get('/api/products', {
       headers: { Authorization: `Bearer ${SAMPLE_INVALID_JWT}` },
     });
-    expect(r.status()).toBe(403);
+    expect(r.status()).toBe(401);
   });
 
-  test('rutas protegidas sin Bearer prefix devuelven 403', async ({ request }) => {
+  test('rutas protegidas sin Bearer prefix devuelven 401', async ({ request }) => {
     const r = await request.get('/api/products', {
       headers: { Authorization: SAMPLE_INVALID_JWT },  // sin 'Bearer'
     });
-    expect(r.status()).toBe(403);
+    expect(r.status()).toBe(401);
   });
 });
 
@@ -63,7 +62,7 @@ test.describe('Validación de input', () => {
       headers: { Authorization: `Bearer ${process.env.AUTH_TOKEN ?? SAMPLE_INVALID_JWT}` },
       data: { invalid: 'payload' },
     });
-    // Token que no sirve: 403. Con token bueno + body inválido: 422 de Zod.
+    // Token que no sirve: 401. Con token bueno + body inválido: 422 de Zod.
     expect([401, 403, 422, 500]).toContain(r.status());
   });
 });

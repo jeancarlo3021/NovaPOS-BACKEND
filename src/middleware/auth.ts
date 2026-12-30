@@ -1,5 +1,6 @@
 import { createMiddleware } from 'hono/factory';
 import { db } from '../db/client.js';
+import { verificarToken } from '../services/verificarToken.js';
 
 type Variables = { userId: string; tenantId: string; role: string };
 
@@ -37,59 +38,19 @@ export const auth = createMiddleware<{ Variables: Variables }>(async (c, next) =
     return c.json({ data: null, error: 'No autorizado: token no proporcionado' }, 401);
   }
 
-  let userId: string | null = null;
-  let error: any = null;
-
-  try {
-    console.log('[AUTH] Validating token for path:', c.req.path);
-
-    // Decode the JWT - split into parts
-    const parts = token.split('.');
-    if (parts.length !== 3) {
-      throw new Error('Invalid token format');
-    }
-
-    // Decode payload (second part)
-    let payload: any;
-    try {
-      const decoded = Buffer.from(parts[1], 'base64').toString('utf-8');
-      payload = JSON.parse(decoded);
-      console.log('[AUTH] Token payload keys:', Object.keys(payload).join(', '));
-    } catch (parseErr: any) {
-      console.error('[AUTH] Failed to parse token payload:', parseErr.message);
-      throw new Error('Failed to parse token');
-    }
-
-    // Extract user ID (Supabase uses 'sub' for user ID)
-    userId = payload.sub;
-
-    if (!userId) {
-      console.warn('[AUTH] Token missing sub claim. Keys:', Object.keys(payload).join(', '));
-      throw new Error('No user ID in token');
-    }
-
-    // Check expiration if present
-    if (payload.exp) {
-      const now = Math.floor(Date.now() / 1000);
-      if (payload.exp < now) {
-        throw new Error('Token expired');
-      }
-    }
-
-    console.log('[AUTH] ✅ Valid token for user:', userId);
-  } catch (err) {
-    console.error('[AUTH] ❌ Token validation failed:', (err instanceof Error) ? err.message : String(err));
-    error = err;
-  }
-
-  if (error || !userId) {
-    console.warn('[AUTH] Token rechazado para:', c.req.path, 'Error:', error?.message || 'No user ID');
+  // La firma, no solo el contenido: ver services/verificarToken.ts.
+  const v = await verificarToken(token);
+  if (!v.ok) {
+    console.warn('[AUTH] Token rechazado para:', c.req.path, '·', v.motivo);
     return c.json({
       data: null,
-      error: 'Token inválido o expirado. Por favor, vuelve a iniciar sesión.',
-      details: process.env.NODE_ENV === 'development' ? error?.message : undefined
-    }, 401);
+      error: v.status === 503
+        ? 'No se pudo comprobar tu sesión en este momento. Probá de nuevo.'
+        : 'Token inválido o expirado. Por favor, vuelve a iniciar sesión.',
+      details: process.env.NODE_ENV === 'development' ? v.motivo : undefined,
+    }, v.status);
   }
+  const userId = v.userId;
 
   /**
    * Quién es el usuario, con memoria corta.

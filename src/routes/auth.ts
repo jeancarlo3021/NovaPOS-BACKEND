@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { anonClient, db } from '../db/client.js';
 import { ok, fail } from '../utils/response.js';
+import { verificarToken } from '../services/verificarToken.js';
 
 const auth = new Hono();
 
@@ -141,18 +142,11 @@ auth.post('/fix-tenant', async (c) => {
   }
 
   try {
-    // Decode token to get user ID
-    const parts = token.split('.');
-    if (parts.length !== 3) {
-      return fail(c, 'Invalid token format', 400);
-    }
-
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf-8'));
-    const userId = payload.sub;
-
-    if (!userId) {
-      return fail(c, 'No user ID in token', 400);
-    }
+    // Esta ruta ESCRIBE en la cuenta del usuario: la firma se comprueba igual que
+    // en el middleware (ver services/verificarToken.ts).
+    const v = await verificarToken(token);
+    if (!v.ok) return fail(c, 'Token inválido o expirado. Por favor, vuelve a iniciar sesión.', v.status);
+    const userId = v.userId;
 
     console.log('[AUTH-FIX] Fixing tenant for user:', userId);
 
