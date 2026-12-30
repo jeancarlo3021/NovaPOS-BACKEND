@@ -7,6 +7,7 @@ import authRoutes      from './routes/auth.js';
 import webhooks        from './routes/webhooks.js';
 import cron            from './routes/cron.js';
 import feExternal      from './routes/feExternal.js';
+import sinpeApp        from './routes/sinpeApp.js';
 import products        from './routes/products.js';
 import categories      from './routes/categories.js';
 import unitTypes       from './routes/unitTypes.js';
@@ -153,6 +154,9 @@ app.route('/webhooks', webhooks);
 
 // Cron externo (cron-job.org) — público, protegido por CRON_SECRET
 app.route('/cron', cron);
+
+// App «Verificador SINPE» del dueño — solo lectura, protegida por SINPE_APP_TOKEN.
+app.route('/sinpe-app', sinpeApp);
 
 // Pasarela de FE para apps EXTERNAS (ej. JKM, que corre sobre su propio proyecto
 // de Supabase). NO usa el auth de NovaPOS: valida el JWT del proyecto Supabase de
